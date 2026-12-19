@@ -963,6 +963,9 @@ mod host_impl {
     #[allow(private_bounds)]
     pub(super) trait SealedHostInstance: Instance {
         fn host_state() -> HostState<'static>;
+
+        /// Let the core's DMA reach memory, if it needs more than the defaults for that.
+        fn dma_init() {}
     }
 
     foreach_interrupt!(
@@ -1000,6 +1003,14 @@ mod host_impl {
                     static STATE: HostStateStorage<CH_COUNT> = HostStateStorage::new(CriticalSectionRawMutex::new());
                     STATE.as_host_state()
                 }
+
+                // The core's DMA is a bus master of its own. With its reset attributes, it
+                // can't reach the secure SRAM aliases the CPU uses; give it those of the CPU,
+                // CID 1, secure and privileged, which the RISAF setup of `init` lets through.
+                fn dma_init() {
+                    use crate::rif::{RifMaster, RifMasterAttributes};
+                    RifMaster::Otg1.set_attributes(&RifMasterAttributes::new(1, true, true));
+                }
             }
         };
         (USB2_OTG_HS, otg, $block:ident, GLOBAL, $irq:ident) => {
@@ -1011,6 +1022,14 @@ mod host_impl {
                     const CH_COUNT: usize = crate::peripherals::USB2_OTG_HS::HOST_CHANNEL_COUNT;
                     static STATE: HostStateStorage<CH_COUNT> = HostStateStorage::new(CriticalSectionRawMutex::new());
                     STATE.as_host_state()
+                }
+
+                // The core's DMA is a bus master of its own. With its reset attributes, it
+                // can't reach the secure SRAM aliases the CPU uses; give it those of the CPU,
+                // CID 1, secure and privileged, which the RISAF setup of `init` lets through.
+                fn dma_init() {
+                    use crate::rif::{RifMaster, RifMasterAttributes};
+                    RifMaster::Otg2.set_attributes(&RifMasterAttributes::new(1, true, true));
                 }
             }
         };
@@ -1095,6 +1114,24 @@ mod host_impl {
                 inner: OtgHostDriver::new(instance),
                 phantom: PhantomData,
                 _wake_guard: crate::rcc::WakeGuard::new(crate::rcc::PowerMode::Sleep),
+            }
+        }
+
+        /// Move the data by DMA, on cores with an internal DMA: the OTG_HS cores, in
+        /// scatter/gather (descriptor) DMA mode where they support it. Full-speed cores keep
+        /// moving it with the CPU.
+        ///
+        /// `buffer` holds 512 bytes for the periodic schedule, and a region per host channel
+        /// for its DMA descriptor and bounce buffer: 512 bytes per channel serve control and
+        /// full-speed pipes, high-speed bulk and interrupt pipes need 1 KB. Isochronous IN
+        /// streams receive into their ring. `buffer` and the rings must be in memory the DMA can
+        /// reach, which excludes the DTCM on the STM32F7 and STM32H7. See
+        /// [`OtgHost::with_dma`](embassy_usb_synopsys_otg::host::OtgHost::with_dma).
+        pub fn with_dma(self, buffer: &'d mut [u8]) -> Self {
+            T::dma_init();
+            Self {
+                inner: self.inner.with_dma(buffer),
+                ..self
             }
         }
 
