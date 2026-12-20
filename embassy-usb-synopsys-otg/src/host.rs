@@ -9,10 +9,10 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::waitqueue::AtomicWaker;
 use embassy_usb_driver::host::{
     AddressSet, DeviceEvent, HostError, PipeError, SplitInfo, SplitSpeed, TimeoutConfig, UsbHostAllocator,
-    UsbHostController, UsbPipe, UsbPipeRequestReader, UsbPipeRequestWriter, pipe,
+    UsbHostController, UsbPipe, UsbPipeReader, UsbPipeRequestReader, UsbPipeWriter, pipe,
 };
 use embassy_usb_driver::{EndpointInfo, EndpointType, Speed};
-use portable_atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering};
+use portable_atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU16, AtomicUsize, Ordering};
 
 use crate::otg_v1::{Otg, vals};
 use crate::{PhyType, SharedRawMutex};
@@ -32,9 +32,64 @@ const EV_DISCONNECT: u16 = 1 << 9;
 const EV_REARM: u16 = 1 << 10;
 /// A received packet didn't fit in the buffer.
 const EV_OVERFLOW: u16 = 1 << 11;
+/// DMA mode: the core's DMA got an AHB error.
+const EV_AHBERR: u16 = 1 << 12;
+/// Descriptor DMA mode: three transaction errors in a row.
+const EV_XCS_XACT: u16 = 1 << 13;
+/// Descriptor DMA mode: an inactive descriptor.
+const EV_BNA: u16 = 1 << 14;
 
 /// HCINT.NYET bit (not exposed by the PAC struct).
 const HCINT_NYET_MASK: u32 = 1 << 6;
+/// HCINT.AHBERR bit, and HCINTMSK.AHBERRM (not exposed by the PAC structs).
+const HCINT_AHBERR_MASK: u32 = 1 << 2;
+/// GHWCFG2.OTG_ARCH: the core has an internal DMA.
+const GHWCFG2_OTG_ARCH_INTERNAL_DMA: u32 = 2;
+/// GHWCFG4.DESC_DMA: the core supports scatter/gather (descriptor) DMA.
+const GHWCFG4_DESC_DMA: u32 = 1 << 30;
+/// HCINT.BNA: the channel reached a descriptor that isn't active.
+const HCINT_BNA_MASK: u32 = 1 << 11;
+/// HCINT.XCS_XACT: descriptor DMA, the core gave up after three transaction errors in a row.
+const HCINT_XCS_XACT_MASK: u32 = 1 << 12;
+
+/// The CPU moves the data through the FIFOs (slave mode).
+const DMA_NONE: u8 = 0;
+/// The core's DMA moves the data of one transfer at a time (buffer DMA mode).
+const DMA_BUFFER: u8 = 1;
+/// The core's DMA works through lists of transfer descriptors (scatter/gather DMA mode).
+const DMA_DESC: u8 = 2;
+
+/// Alignment and size granularity of the DMA memory regions. A descriptor list must be aligned
+/// to 512 bytes (Linux' dwc2 driver allocates them like that).
+const DMA_REGION_ALIGN: usize = 512;
+/// Start of a channel's bounce buffer in its region, after its descriptor.
+const DMA_BOUNCE_OFFSET: usize = 32;
+
+/// Descriptor DMA: offsets of a transfer's descriptor and data in the channel's DMA region.
+#[derive(Clone, Copy)]
+struct DescLayout {
+    desc: usize,
+    data: usize,
+}
+/// Entries of the frame list.
+const FRAME_LIST_LEN: usize = 64;
+
+/// Descriptor status quadlet: active, the core owns it.
+const DESC_A: u32 = 1 << 31;
+/// Descriptor status quadlet: the transfer failed (DESC_STS = PKTERR).
+const DESC_STS_MASK: u32 = 0b11 << 28;
+/// Descriptor status quadlet: last descriptor of the list.
+const DESC_EOL: u32 = 1 << 26;
+/// Descriptor status quadlet: interrupt (XFRC) when done.
+const DESC_IOC: u32 = 1 << 25;
+/// Descriptor status quadlet: a SETUP packet.
+const DESC_SUP: u32 = 1 << 24;
+/// Descriptor status quadlet: bytes to transfer, and after an IN transfer the bytes not received.
+const DESC_NBYTES_MASK: u32 = 0x1_ffff;
+/// [`DESC_NBYTES_MASK`] of isochronous descriptors.
+const DESC_ISO_NBYTES_MASK: u32 = 0xfff;
+/// GAHBCFG.HBSTLEN: INCR4 bursts, as ST's HAL uses.
+const HBSTLEN_INCR4: u8 = 0b0011;
 
 enum ChannelEvent {
     None,
@@ -67,7 +122,96 @@ struct ChannelState {
     allocated: AtomicBool,
     /// The channel's task waits for a SOF.
     wait_sof: AtomicBool,
+    /// Isochronous IN stream that the interrupt handler receives into.
+    ring: IsoRing,
 }
+
+/// State of an [`OtgPipeReader`], shared with the interrupt handler.
+///
+/// The ring is divided into `slots` slots of `slot_size` bytes: a 4-byte header (packet length,
+/// and [`SLOT_GAP`] if packets were lost before it) and room for one packet. The interrupt
+/// handler fills slot `head` and advances `head`; the stream reads slot `tail` and advances
+/// `tail` once the caller is done with it. Slots `tail..head` hold packets. One slot always
+/// stays free, so `head == tail` means empty.
+///
+/// The fields in `UnsafeCell`s are only accessed by the interrupt handler, or with interrupts
+/// disabled while `active` is false.
+struct IsoRing {
+    active: AtomicBool,
+    head: AtomicU16,
+    tail: AtomicU16,
+    base: UnsafeCell<*mut u8>,
+    slot_size: UnsafeCell<u16>,
+    slots: UnsafeCell<u16>,
+    /// Bytes per service interval: max packet size times transactions.
+    transfer_size: UnsafeCell<u16>,
+    /// Transactions per service interval.
+    transactions: UnsafeCell<u8>,
+    /// Data PID of the first packet of a service interval.
+    dpid: UnsafeCell<u8>,
+    interval: UnsafeCell<u16>,
+    /// The (micro)frame of the next service interval, or [`NO_FRAME`] before the first.
+    next_frame: UnsafeCell<u16>,
+    /// A halt was requested and its CHH hasn't arrived yet.
+    halting: UnsafeCell<bool>,
+    /// Packets were lost since the last one stored.
+    gap: UnsafeCell<bool>,
+    /// How the core moves the data, see [`HostStateFields::dma_mode`].
+    mode: UnsafeCell<u8>,
+    /// Descriptor DMA: the descriptor list, `n_desc` descriptors of two words, indexed by
+    /// (micro)frame number.
+    desc: UnsafeCell<*mut u32>,
+    n_desc: UnsafeCell<u16>,
+    /// Descriptor DMA: what descriptors receive into while no slot is free.
+    discard: UnsafeCell<*mut u8>,
+    /// Descriptor DMA: the slot the next armed descriptor gets. Slots `head..arm` are armed.
+    arm: UnsafeCell<u16>,
+    /// Descriptor DMA: the (micro)frame of the oldest armed descriptor, and how many are armed,
+    /// one per service interval.
+    done_frame: UnsafeCell<u16>,
+    armed: UnsafeCell<u16>,
+    /// Descriptor DMA: descriptors per batch; the last one of a batch interrupts.
+    batch: UnsafeCell<u16>,
+    /// An [`OtgPipeWriter`]: the stream fills slot `head`, descriptors send slots
+    /// `tail..arm`, and slots `arm..head` are queued.
+    out: UnsafeCell<bool>,
+}
+
+impl IsoRing {
+    const fn new() -> Self {
+        Self {
+            active: AtomicBool::new(false),
+            head: AtomicU16::new(0),
+            tail: AtomicU16::new(0),
+            base: UnsafeCell::new(core::ptr::null_mut()),
+            slot_size: UnsafeCell::new(0),
+            slots: UnsafeCell::new(0),
+            transfer_size: UnsafeCell::new(0),
+            transactions: UnsafeCell::new(1),
+            dpid: UnsafeCell::new(0),
+            interval: UnsafeCell::new(1),
+            next_frame: UnsafeCell::new(NO_FRAME),
+            halting: UnsafeCell::new(false),
+            gap: UnsafeCell::new(false),
+            mode: UnsafeCell::new(DMA_NONE),
+            desc: UnsafeCell::new(core::ptr::null_mut()),
+            n_desc: UnsafeCell::new(0),
+            discard: UnsafeCell::new(core::ptr::null_mut()),
+            arm: UnsafeCell::new(0),
+            done_frame: UnsafeCell::new(0),
+            armed: UnsafeCell::new(0),
+            batch: UnsafeCell::new(1),
+            out: UnsafeCell::new(false),
+        }
+    }
+}
+
+/// [`IsoRing::next_frame`] before the first packet. Frame numbers are 14 bits.
+const NO_FRAME: u16 = 0xffff;
+/// Size of a ring slot's header.
+const SLOT_HEADER: usize = 4;
+/// Ring slot header flag: packets were lost before this one.
+const SLOT_GAP: u32 = 1 << 31;
 
 // SAFETY: Buffer access is synchronized between ISR and poll_fn via result atomic.
 unsafe impl Send for ChannelState {}
@@ -78,6 +222,12 @@ struct HostStateFields {
     port_event: AtomicU8,
     port_speed: AtomicU8,
     device_generation: [AtomicU8; 128],
+    /// How the core moves the data: [`DMA_NONE`], [`DMA_BUFFER`] or [`DMA_DESC`].
+    dma_mode: AtomicU8,
+    /// The memory of [`OtgHost::with_dma`], aligned to [`DMA_REGION_ALIGN`]: the frame list,
+    /// then a region of `dma_region_size` bytes per channel.
+    dma_base: AtomicPtr<u8>,
+    dma_region_size: AtomicUsize,
     /// Sizes of the non-periodic and periodic TX FIFOs in words, 0 before the host is
     /// initialized.
     nptx_fifo_words: AtomicU16,
@@ -110,6 +260,7 @@ where
                     rx_capacity: UnsafeCell::new(0),
                     allocated: AtomicBool::new(false),
                     wait_sof: AtomicBool::new(false),
+                    ring: IsoRing::new(),
                 }
             }; CH_COUNT],
             fields: HostStateFields {
@@ -117,6 +268,9 @@ where
                 port_event: AtomicU8::new(0),
                 port_speed: AtomicU8::new(0),
                 device_generation: [const { AtomicU8::new(0) }; 128],
+                dma_mode: AtomicU8::new(DMA_NONE),
+                dma_base: AtomicPtr::new(core::ptr::null_mut()),
+                dma_region_size: AtomicUsize::new(0),
                 nptx_fifo_words: AtomicU16::new(0),
                 ptx_fifo_words: AtomicU16::new(0),
             },
@@ -212,10 +366,21 @@ where
     // Clear SOF interrupt immediately to avoid flooding.
     if gintsts.sof() {
         r.gintsts().write(|w| w.set_sof(true));
-        for ch in state.channels {
+        let mut needed = false;
+        for (i, ch) in state.channels.iter().enumerate() {
             if ch.wait_sof.swap(false, Ordering::AcqRel) {
                 ch.waker.wake();
             }
+            // In descriptor DMA mode, the core arms the stream's channel by itself.
+            if ch.ring.active.load(Ordering::Acquire) && unsafe { *ch.ring.mode.get() } != DMA_DESC {
+                unsafe { ring_arm(r, i, ch) };
+                needed = true;
+            }
+        }
+        // Nobody needs the next one: mask it until somebody does (see `enable_sof`). The tasks
+        // just woken set `wait_sof` again if they keep waiting.
+        if !needed && !state.channels.iter().any(|ch| ch.wait_sof.load(Ordering::Acquire)) {
+            r.gintmsk().modify(|w| w.set_sofm(false));
         }
     }
 
@@ -278,8 +443,9 @@ where
         state.fields.port_waker.wake();
     }
 
-    // RX FIFO non-empty (IN data received)
-    while r.gintsts().read().rxflvl() {
+    // RX FIFO non-empty (IN data received). In DMA mode, the DMA empties it.
+    let mode = state.fields.dma_mode.load(Ordering::Relaxed);
+    while mode == DMA_NONE && r.gintsts().read().rxflvl() {
         let status = r.grxstsp().read();
         let ch_num = status.epnum() as usize; // In host mode, epnum field is channel number
         let len = status.bcnt() as usize;
@@ -302,6 +468,25 @@ where
 
         match status.pktstsh() {
             vals::Pktstsh::IN_DATA_RX => {
+                // A high-bandwidth isochronous IN: the next packet of the microframe follows right
+                // away, so request it before draining this one (see the re-arm below). DATA0 is
+                // the last packet of the microframe. Only for a transfer still waiting for its
+                // packets, and not while the channel is being disabled: that would cancel the
+                // disable.
+                let hcchar = r.hcchar(ch_num).read();
+                let waiting = !unsafe { *state.channels[ch_num].rx_buffer.get() }.is_null();
+                if status.dpid() != vals::Dpid::DATA0
+                    && hcchar.eptyp() == vals::Eptyp::ISOCHRONOUS
+                    && waiting
+                    && !hcchar.chdis()
+                    && r.hctsiz(ch_num).read().pktcnt() > 0
+                    && queue_space(r, ch_num) > 0
+                {
+                    r.hcchar(ch_num).modify(|w| {
+                        w.set_chena(true);
+                        w.set_chdis(false);
+                    });
+                }
                 // Read data from FIFO into channel buffer
                 let ch_state = &state.channels[ch_num];
                 let buf_ptr = unsafe { *ch_state.rx_buffer.get() };
@@ -378,9 +563,14 @@ where
         //
         // Each re-arm posts a request, which needs a free entry in the request queue
         // (RM0090 §35.6.4). When there is none, the channel's task posts it when there is.
+        //
+        // Isochronous channels were re-armed before draining, if at all: a high-bandwidth
+        // isochronous IN ends with a DATA0 packet, even when the device sends fewer packets than
+        // the channel's multi count.
         if ch_num < ch_count && matches!(status.pktstsh(), vals::Pktstsh::IN_DATA_RX) {
             let hctsiz = r.hctsiz(ch_num).read();
-            if hctsiz.pktcnt() > 0 {
+            let iso = r.hcchar(ch_num).read().eptyp() == vals::Eptyp::ISOCHRONOUS;
+            if hctsiz.pktcnt() > 0 && !iso {
                 if queue_space(r, ch_num) > 0 {
                     r.hcchar(ch_num).modify(|w| {
                         w.set_chena(true);
@@ -431,6 +621,15 @@ where
                 if hcint.chh() {
                     events |= EV_CHH;
                 }
+                if hcint.0 & HCINT_AHBERR_MASK != 0 {
+                    events |= EV_AHBERR;
+                }
+                if hcint.0 & HCINT_XCS_XACT_MASK != 0 {
+                    events |= EV_XCS_XACT;
+                }
+                if hcint.0 & HCINT_BNA_MASK != 0 {
+                    events |= EV_BNA;
+                }
 
                 trace!(
                     "otg-host: hcint ch={} raw={:#010x} -> events={:#06x}",
@@ -440,6 +639,16 @@ where
                 // Clear all channel interrupts
                 r.hcint(ch).write_value(hcint);
 
+                let ch_state = &state.channels[ch];
+                if ch_state.ring.active.load(Ordering::Acquire) {
+                    match mode {
+                        DMA_DESC => unsafe { ring_event_desc(r, ch, ch_state, events) },
+                        DMA_BUFFER => unsafe { ring_event_dma(r, ch, ch_state, events) },
+                        _ => unsafe { ring_event(r, ch, ch_state, events) },
+                    }
+                    continue;
+                }
+
                 if events != 0 {
                     state.channels[ch].result.fetch_or(events, Ordering::Release);
                     state.channels[ch].waker.wake();
@@ -447,6 +656,16 @@ where
             }
         }
     }
+}
+
+/// Unmask the SOF interrupt, 8000 per second at high speed. The handler masks it again on the
+/// first SOF that no channel needs: one waiting for a frame (`wait_sof`), or an isochronous IN
+/// stream that the handler arms every service interval (not in descriptor DMA mode).
+///
+/// Set `wait_sof` or activate the stream first, so that the handler doesn't mask it again in
+/// between.
+fn enable_sof(r: Otg) {
+    critical_section::with(|_| r.gintmsk().modify(|w| w.set_sofm(true)));
 }
 
 /// Free entries in the request queue that channel `ch`'s transactions go to.
@@ -458,6 +677,525 @@ fn queue_space(r: Otg, ch: usize) -> usize {
         vals::Eptyp::INTERRUPT | vals::Eptyp::ISOCHRONOUS => r.hptxsts().read().ptxqsav() as usize,
         _ => r.hnptxsts().read().nptqxsav() as usize,
     }
+}
+
+/// Isochronous IN stream: arm channel `ch` for the next (micro)frame if it is a service interval
+/// and a slot is free. Called by the interrupt handler on every SOF and after every packet.
+///
+/// # Safety
+/// Must be called from the interrupt handler, with the ring active.
+unsafe fn ring_arm(r: Otg, ch: usize, state: &ChannelState) {
+    let ring = &state.ring;
+    unsafe {
+        // Also not while the last transfer is outstanding: in buffer DMA mode the channel has
+        // halted (CHENA is 0) before its interrupt is handled, and the handler serves the SOF
+        // first.
+        if *ring.halting.get() || r.hcchar(ch).read().chena() || !(*state.rx_buffer.get()).is_null() {
+            return;
+        }
+        let next = r.hfnum().read().frnum().wrapping_add(1) & FRAME_MASK;
+        let expected = *ring.next_frame.get();
+        let interval = *ring.interval.get();
+        // The first service interval at or after `next`, in the phase of the previous ones.
+        let target = if expected == NO_FRAME {
+            next
+        } else {
+            let late = next.wrapping_sub(expected) & FRAME_MASK;
+            if late > FRAME_MASK / 2 {
+                expected // still ahead
+            } else {
+                expected.wrapping_add(late.div_ceil(interval) * interval) & FRAME_MASK
+            }
+        };
+        if target != next {
+            return; // A later SOF arms it.
+        }
+
+        let slots = *ring.slots.get();
+        let head = ring.head.load(Ordering::Relaxed);
+        // The DMA posts the requests itself.
+        let dma = *ring.mode.get() == DMA_BUFFER;
+        if (head + 1) % slots == ring.tail.load(Ordering::Acquire) || (!dma && queue_space(r, ch) == 0) {
+            // Full, or no room to post the request: this interval is lost.
+            return;
+        }
+        if expected != NO_FRAME && target != expected {
+            *ring.gap.get() = true;
+        }
+        *ring.next_frame.get() = target.wrapping_add(interval) & FRAME_MASK;
+
+        let size = *ring.transfer_size.get();
+        let slot = (*ring.base.get()).add(head as usize * *ring.slot_size.get() as usize);
+        *state.rx_buffer.get() = slot.add(SLOT_HEADER);
+        *state.rx_count.get() = 0;
+        *state.rx_capacity.get() = size as usize;
+        r.hctsiz(ch).write(|w| {
+            w.set_xfrsiz(size as u32);
+            w.set_pktcnt(*ring.transactions.get() as u16);
+            w.set_dpid(*ring.dpid.get());
+        });
+        if dma {
+            // The slot is free, so whatever the cache holds of it is stale. Slots are whole
+            // cache lines (see `OtgPipeReader::new`).
+            dcache::invalidate(slot, *ring.slot_size.get() as usize);
+            r.hcdma(ch)
+                .write_value(crate::otg_v1::regs::Hcdma(slot.add(SLOT_HEADER) as u32));
+        }
+        r.hcchar(ch).modify(|w| {
+            w.set_oddfrm(target & 1 == 1);
+            w.set_chena(true);
+            w.set_chdis(false);
+        });
+    }
+}
+
+/// Isochronous IN stream: handle the channel events of channel `ch`.
+///
+/// # Safety
+/// Must be called from the interrupt handler, with the ring active.
+unsafe fn ring_event(r: Otg, ch: usize, state: &ChannelState, events: u16) {
+    let ring = &state.ring;
+    unsafe {
+        if events & EV_CHH != 0 {
+            *ring.halting.get() = false;
+        }
+        let armed = !(*state.rx_buffer.get()).is_null();
+        if armed && events & (EV_XFRC | EV_TXERR | EV_BBERR | EV_FRMOR | EV_DTERR) != 0 {
+            // Set by the RX FIFO handling when the packet didn't fit.
+            let overflow = state.result.fetch_and(!EV_OVERFLOW, Ordering::AcqRel) & EV_OVERFLOW != 0;
+            if events & EV_XFRC != 0 && !overflow {
+                let slot = (*state.rx_buffer.get()).sub(SLOT_HEADER);
+                let gap = if core::mem::take(&mut *ring.gap.get()) {
+                    SLOT_GAP
+                } else {
+                    0
+                };
+                (slot as *mut u32).write(*state.rx_count.get() as u32 | gap);
+                let head = ring.head.load(Ordering::Relaxed);
+                ring.head.store((head + 1) % *ring.slots.get(), Ordering::Release);
+                state.waker.wake();
+            } else {
+                *ring.gap.get() = true;
+            }
+            *state.rx_buffer.get() = core::ptr::null_mut();
+            *state.rx_capacity.get() = 0;
+            // After an error the channel stays enabled until halted.
+            if r.hcchar(ch).read().chena() {
+                r.hcchar(ch).modify(|w| {
+                    w.set_chena(true);
+                    w.set_chdis(true);
+                });
+                *ring.halting.get() = true;
+            }
+        }
+        ring_arm(r, ch, state);
+    }
+}
+
+/// Isochronous IN stream in DMA mode: handle the channel events of channel `ch`.
+///
+/// The channel interrupts once it has halted, at the end of each service interval, with the
+/// status bits of how it went.
+///
+/// # Safety
+/// Must be called from the interrupt handler, with the ring active.
+unsafe fn ring_event_dma(r: Otg, ch: usize, state: &ChannelState, events: u16) {
+    let ring = &state.ring;
+    unsafe {
+        let buffer = *state.rx_buffer.get();
+        if events & EV_CHH == 0 || buffer.is_null() {
+            return;
+        }
+        if events & EV_XFRC != 0 {
+            let size = *ring.transfer_size.get() as u32;
+            let len = size.saturating_sub(r.hctsiz(ch).read().xfrsiz());
+            let slot = buffer.sub(SLOT_HEADER);
+            // Drop what the CPU may have fetched while the DMA wrote.
+            dcache::invalidate(slot, *ring.slot_size.get() as usize);
+            let gap = if core::mem::take(&mut *ring.gap.get()) {
+                SLOT_GAP
+            } else {
+                0
+            };
+            (slot as *mut u32).write(len | gap);
+            let head = ring.head.load(Ordering::Relaxed);
+            ring.head.store((head + 1) % *ring.slots.get(), Ordering::Release);
+            state.waker.wake();
+        } else {
+            // Transaction error, babble, frame overrun, data toggle or AHB error.
+            *ring.gap.get() = true;
+        }
+        *state.rx_buffer.get() = core::ptr::null_mut();
+        ring_arm(r, ch, state);
+    }
+}
+
+/// Isochronous IN stream in descriptor DMA mode: batches of descriptors armed ahead of the core.
+const DESC_STREAM_BATCHES: u16 = 2;
+
+/// Isochronous IN stream in descriptor DMA mode: the descriptor of (micro)frame `frame`. The
+/// core picks a descriptor by the frame number.
+///
+/// # Safety
+/// The stream's descriptor list must be set up.
+unsafe fn ring_desc(ring: &IsoRing, frame: u16) -> *mut u32 {
+    unsafe {
+        let idx = frame & (*ring.n_desc.get() - 1);
+        (*ring.desc.get()).add(idx as usize * 2)
+    }
+}
+
+/// Isochronous IN stream in descriptor DMA mode: arm descriptors until
+/// [`DESC_STREAM_BATCHES`] batches are armed.
+///
+/// Each descriptor gets the next free slot, or the discard buffer while none is free. A batch is
+/// whole cache lines of descriptors ahead of the one the core works on, so writing them back
+/// doesn't overwrite what the core wrote.
+///
+/// # Safety
+/// Must be called from the interrupt handler, or with interrupts disabled, with the ring set up.
+unsafe fn ring_fill_desc(ring: &IsoRing) {
+    unsafe {
+        let step = *ring.interval.get();
+        let batch = *ring.batch.get();
+        let slots = *ring.slots.get();
+        let slot_size = *ring.slot_size.get() as usize;
+        let size = *ring.transfer_size.get() as u32;
+        while *ring.armed.get() < batch * DESC_STREAM_BATCHES {
+            let n = *ring.armed.get();
+            let frame = (*ring.done_frame.get()).wrapping_add(n * step) & FRAME_MASK;
+            let arm = *ring.arm.get();
+            let buf = if (arm + 1) % slots != ring.tail.load(Ordering::Acquire) {
+                *ring.arm.get() = (arm + 1) % slots;
+                let slot = (*ring.base.get()).add(arm as usize * slot_size);
+                // The slot is free, so whatever the cache holds of it is stale.
+                dcache::invalidate(slot, slot_size);
+                slot.add(SLOT_HEADER)
+            } else {
+                *ring.discard.get()
+            };
+            let ioc = if (frame / step) % batch == batch - 1 {
+                DESC_IOC
+            } else {
+                0
+            };
+            let d = ring_desc(ring, frame);
+            d.add(1).write_volatile(buf as u32);
+            d.write_volatile(DESC_A | ioc | size);
+            dcache::clean(d as *const u8, 8);
+            *ring.armed.get() = n + 1;
+        }
+    }
+}
+
+/// Isochronous IN stream in descriptor DMA mode: hand the armed descriptors the core is done
+/// with to the stream, oldest first. With `all`, the channel has halted, and every armed
+/// descriptor goes, whether the core got to it or not.
+///
+/// A descriptor with a slot fills slot `head`: slots are armed in the order of the descriptors.
+/// A slot that got nothing holds an empty packet flagged [`SLOT_GAP`].
+///
+/// Returns `false` if the core skipped an armed descriptor.
+///
+/// # Safety
+/// Must be called from the interrupt handler, or with interrupts disabled, with the ring set up.
+unsafe fn ring_retire_desc(r: Otg, state: &ChannelState, all: bool) -> bool {
+    let ring = &state.ring;
+    unsafe {
+        let now = r.hfnum().read().frnum();
+        let step = *ring.interval.get();
+        let slots = *ring.slots.get();
+        let slot_size = *ring.slot_size.get() as usize;
+        let size = *ring.transfer_size.get() as u32;
+        while *ring.armed.get() > 0 {
+            let frame = *ring.done_frame.get();
+            let d = ring_desc(ring, frame);
+            dcache::invalidate(d as *const u8, 8);
+            let status = d.read_volatile();
+            let buf = d.add(1).read_volatile() as *mut u8;
+            let done = status & DESC_A == 0;
+            if !done && !all {
+                // Still to come, or in the works: the core writes the descriptor back after the
+                // (micro)frame.
+                let behind = now.wrapping_sub(frame) & FRAME_MASK;
+                if behind <= 1 || behind > FRAME_MASK / 2 {
+                    break;
+                }
+                return false;
+            }
+            let good = done && status & DESC_STS_MASK == 0;
+            if !good {
+                *ring.gap.get() = true;
+            }
+            if buf != *ring.discard.get() {
+                let head = ring.head.load(Ordering::Relaxed);
+                let slot = (*ring.base.get()).add(head as usize * slot_size);
+                let len = if good {
+                    let len = size - (status & DESC_ISO_NBYTES_MASK).min(size);
+                    // Drop what the CPU may have fetched of the packet while the DMA wrote. The
+                    // rest of the slot isn't the packet's: arming the slot invalidated it all.
+                    dcache::invalidate(slot, SLOT_HEADER + len as usize);
+                    len
+                } else {
+                    0
+                };
+                let gap = if core::mem::take(&mut *ring.gap.get()) {
+                    SLOT_GAP
+                } else {
+                    0
+                };
+                (slot as *mut u32).write(len | gap);
+                ring.head.store((head + 1) % slots, Ordering::Release);
+                state.waker.wake();
+            } else {
+                *ring.gap.get() = true;
+            }
+            *ring.done_frame.get() = frame.wrapping_add(step) & FRAME_MASK;
+            *ring.armed.get() -= 1;
+        }
+        true
+    }
+}
+
+/// Isochronous OUT stream in descriptor DMA mode: arm descriptors until
+/// [`DESC_STREAM_BATCHES`] batches are armed.
+///
+/// Each descriptor sends the next queued packet, or an empty one while none is queued.
+///
+/// # Safety
+/// Must be called from the interrupt handler, or with interrupts disabled, with the ring set up.
+unsafe fn ring_fill_desc_out(ring: &IsoRing) {
+    unsafe {
+        let step = *ring.interval.get();
+        let batch = *ring.batch.get();
+        let slots = *ring.slots.get();
+        let slot_size = *ring.slot_size.get() as usize;
+        while *ring.armed.get() < batch * DESC_STREAM_BATCHES {
+            let n = *ring.armed.get();
+            let frame = (*ring.done_frame.get()).wrapping_add(n * step) & FRAME_MASK;
+            let arm = *ring.arm.get();
+            let (buf, len) = if arm != ring.head.load(Ordering::Acquire) {
+                *ring.arm.get() = (arm + 1) % slots;
+                let slot = (*ring.base.get()).add(arm as usize * slot_size);
+                (slot.add(SLOT_HEADER), (slot as *const u32).read())
+            } else {
+                (*ring.discard.get(), 0)
+            };
+            let ioc = if (frame / step) % batch == batch - 1 {
+                DESC_IOC
+            } else {
+                0
+            };
+            let d = ring_desc(ring, frame);
+            d.add(1).write_volatile(buf as u32);
+            d.write_volatile(DESC_A | ioc | len);
+            dcache::clean(d as *const u8, 8);
+            *ring.armed.get() = n + 1;
+        }
+    }
+}
+
+/// Isochronous OUT stream in descriptor DMA mode: free the slots of the armed descriptors the
+/// core is done with, oldest first. With `all`, the channel has halted, and every armed
+/// descriptor goes, sent or not.
+///
+/// Returns `false` if the core skipped an armed descriptor.
+///
+/// # Safety
+/// Must be called from the interrupt handler, or with interrupts disabled, with the ring set up.
+unsafe fn ring_retire_desc_out(r: Otg, state: &ChannelState, all: bool) -> bool {
+    let ring = &state.ring;
+    unsafe {
+        let now = r.hfnum().read().frnum();
+        let step = *ring.interval.get();
+        let slots = *ring.slots.get();
+        while *ring.armed.get() > 0 {
+            let frame = *ring.done_frame.get();
+            let d = ring_desc(ring, frame);
+            dcache::invalidate(d as *const u8, 8);
+            let status = d.read_volatile();
+            let buf = d.add(1).read_volatile() as *mut u8;
+            if status & DESC_A != 0 && !all {
+                let behind = now.wrapping_sub(frame) & FRAME_MASK;
+                if behind <= 1 || behind > FRAME_MASK / 2 {
+                    break;
+                }
+                return false;
+            }
+            if buf != *ring.discard.get() {
+                let tail = ring.tail.load(Ordering::Relaxed);
+                ring.tail.store((tail + 1) % slots, Ordering::Release);
+                state.waker.wake();
+            }
+            *ring.done_frame.get() = frame.wrapping_add(step) & FRAME_MASK;
+            *ring.armed.get() -= 1;
+        }
+        true
+    }
+}
+
+/// Isochronous IN stream in descriptor DMA mode: clear the descriptor list, arm the first
+/// batches from a few (micro)frames ahead on, and enable the channel, which is halted.
+///
+/// # Safety
+/// Must be called from the interrupt handler, or with interrupts disabled, with the ring set up
+/// and its armed descriptors retired.
+unsafe fn ring_start_desc(r: Otg, ch: usize, ring: &IsoRing) {
+    unsafe {
+        let n_desc = *ring.n_desc.get();
+        let desc = *ring.desc.get();
+        for i in 0..n_desc as usize * 2 {
+            desc.add(i).write_volatile(0);
+        }
+        dcache::clean(desc as *const u8, n_desc as usize * 8);
+
+        // Start at a batch boundary, a millisecond ahead at high speed: whole cache lines of
+        // descriptors the core hasn't looked at yet.
+        let high_speed = n_desc == DESC_LIST_HS;
+        let step = *ring.interval.get() as u32;
+        let unit = step * *ring.batch.get() as u32;
+        let lead = if high_speed { 10 } else { 2 };
+        let now = r.hfnum().read().frnum() as u32;
+        *ring.done_frame.get() = ((now + lead).div_ceil(unit) * unit) as u16 & FRAME_MASK;
+        *ring.armed.get() = 0;
+        if *ring.out.get() {
+            *ring.arm.get() = ring.tail.load(Ordering::Relaxed);
+            ring_fill_desc_out(ring);
+        } else {
+            *ring.arm.get() = ring.head.load(Ordering::Relaxed);
+            ring_fill_desc(ring);
+        }
+
+        r.hctsiz(ch).write(|w| {
+            w.set_dpid(*ring.dpid.get());
+            w.set_ntdl((n_desc - 1) as u8);
+            w.set_schedinfo(schedule_info(step as u16, high_speed));
+        });
+        r.hcdma(ch).write_value(crate::otg_v1::regs::Hcdma(desc as u32));
+        r.hcchar(ch).modify(|w| {
+            w.set_chena(true);
+            w.set_chdis(false);
+        });
+    }
+}
+
+/// Isochronous IN stream in descriptor DMA mode: handle the channel events of channel `ch`.
+///
+/// The last descriptor of each batch interrupts (XFRC): the handler hands the completed ones to
+/// the stream, and arms the next batch. If the core skipped one, the list is out of step with
+/// it: the handler halts the channel, and starts over once it has halted, as it does after the
+/// core halted it because a descriptor wasn't ready (BNA). After any other halt (an AHB error,
+/// a bus reset) the stream stops, and ends for its caller with [`PipeError::Disconnected`].
+///
+/// # Safety
+/// Must be called from the interrupt handler, with the ring active.
+unsafe fn ring_event_desc(r: Otg, ch: usize, state: &ChannelState, events: u16) {
+    let ring = &state.ring;
+    unsafe {
+        let out = *ring.out.get();
+        if events & EV_CHH != 0 {
+            let ours = core::mem::take(&mut *ring.halting.get());
+            if out {
+                ring_retire_desc_out(r, state, true);
+            } else {
+                ring_retire_desc(r, state, true);
+            }
+            if events & EV_AHBERR == 0 && (ours || events & EV_BNA != 0) {
+                ring_start_desc(r, ch, ring);
+            } else {
+                ring.active.store(false, Ordering::Release);
+                state.result.fetch_or(events & EV_AHBERR, Ordering::Release);
+                state.waker.wake();
+            }
+            return;
+        }
+        if *ring.halting.get() || events & EV_XFRC == 0 {
+            return;
+        }
+        let in_step = if out {
+            ring_retire_desc_out(r, state, false)
+        } else {
+            ring_retire_desc(r, state, false)
+        };
+        if in_step {
+            if out {
+                ring_fill_desc_out(ring);
+            } else {
+                ring_fill_desc(ring);
+            }
+        } else {
+            *ring.halting.get() = true;
+            r.hcchar(ch).modify(|w| {
+                w.set_chena(true);
+                w.set_chdis(true);
+            });
+        }
+    }
+}
+
+/// The error of a stream that the interrupt handler stopped (see [`ring_event_desc`]):
+/// [`PipeError::Disconnected`], which ends a stream.
+fn stopped_error(state: &ChannelState) -> PipeError {
+    if state.result.load(Ordering::Acquire) & EV_AHBERR != 0 {
+        error!("otg-host: DMA AHB error, is the ring in memory the DMA can reach?");
+    }
+    PipeError::Disconnected
+}
+
+/// Isochronous IN stream in descriptor DMA mode: descriptors per batch, for a service interval
+/// of `interval` (micro)frames: a batch spans 8 (micro)frames, 1 ms at high speed, and fills
+/// at least a cache line of descriptors. The core interrupts once per batch, so a longer batch
+/// means fewer interrupts, but more slots in flight.
+fn desc_batch(interval: u16) -> u16 {
+    (8 / interval.max(1)).max(1)
+}
+
+/// Descriptors of the list of a high-speed isochronous channel: one per microframe of 32
+/// frames. Full-speed lists have one per frame of [`FRAME_LIST_LEN`] frames.
+const DESC_LIST_HS: u16 = 256;
+
+/// HCTSIZ.SCHED_INFO: the microframes of a frame a high-speed periodic channel is serviced in,
+/// every `interval` microframes. Full-speed channels: all of them.
+fn schedule_info(interval: u16, high_speed: bool) -> u8 {
+    match interval {
+        _ if !high_speed => 0xff,
+        1 => 0xff,
+        2 => 0x55,
+        4 => 0x11,
+        _ => 0x01,
+    }
+}
+
+/// Descriptor DMA: add channel `ch` to, or remove it from, frame list entries: every `every`th
+/// from `first` on.
+///
+/// # Safety
+/// The frame list must be set up (descriptor DMA mode).
+unsafe fn frame_list_update<M: SharedRawMutex>(
+    state: &HostState<'_, M>,
+    ch: usize,
+    first: usize,
+    every: usize,
+    on: bool,
+) {
+    let list = state.fields.dma_base.load(Ordering::Relaxed) as *mut u32;
+    let every = every.clamp(1, FRAME_LIST_LEN);
+    state.mutex.lock(|| {
+        let mut i = first % FRAME_LIST_LEN;
+        loop {
+            // SAFETY: the frame list has FRAME_LIST_LEN entries, and the lock serializes updates.
+            unsafe {
+                let e = list.add(i);
+                let v = e.read_volatile();
+                e.write_volatile(if on { v | 1 << ch } else { v & !(1 << ch) });
+            }
+            i += every;
+            if i >= FRAME_LIST_LEN {
+                break;
+            }
+        }
+        dcache::clean(list as *const u8, FRAME_LIST_LEN * 4);
+    });
 }
 
 /// Clear HPRT W1C interrupt bits without accidentally clearing pena.
@@ -503,12 +1241,53 @@ impl<'d, M> OtgHost<'d, M>
 where
     M: SharedRawMutex,
 {
-    /// Create a new OTG host driver.
+    /// Create a new OTG host driver. The CPU moves the data through the core's FIFOs.
     pub fn new(instance: OtgHostInstance<'d, M>) -> Self {
+        let fields = &instance.state.fields;
+        fields.dma_base.store(core::ptr::null_mut(), Ordering::Relaxed);
+        fields.dma_region_size.store(0, Ordering::Relaxed);
         Self {
             instance,
             inited: false,
         }
+    }
+
+    /// Move the data by DMA, if the core has an internal DMA (high-speed cores usually do):
+    /// in scatter/gather (descriptor) DMA mode where the core supports it, else in buffer DMA
+    /// mode. Without a DMA, and if `buffer` is too small, the CPU moves the data as without this.
+    ///
+    /// `buffer` holds the frame list of the periodic schedule (512 bytes), and one region per
+    /// host channel, of the rest divided evenly and in multiples of 512 bytes. A region holds
+    /// the channel's DMA descriptor (32 bytes), and the bounce buffer the DMA reads from and
+    /// writes to for every transfer but isochronous IN streams, which it receives into the
+    /// stream's ring directly. The bounce buffer must hold the max packet size of the channel's
+    /// pipe: 512 bytes for high-speed bulk pipes, up to 1024 for high-speed interrupt pipes, so
+    /// regions of 512 bytes serve control and full-speed pipes, and 1 KB regions the others.
+    /// Longer transfers go through the bounce buffer in steps.
+    ///
+    /// The regions are aligned to 512 bytes, so the bytes of `buffer` before a 512-byte boundary
+    /// go unused: align it, with `#[repr(align(512))]` on a wrapper struct, for example.
+    ///
+    /// `buffer`, and the rings of isochronous IN streams, must be in memory the core's DMA can
+    /// reach: not in the DTCM of an STM32H7, for example. On Cortex-M cores with a data cache,
+    /// the driver cleans and invalidates the cache lines of the memory it hands to the DMA.
+    ///
+    /// In descriptor DMA mode, isochronous pipes only stream ([`UsbPipe::into_reader`],
+    /// [`UsbPipe::into_writer`]): their `request_in` and `request_out` return
+    /// [`PipeError::Unsupported`].
+    ///
+    /// # Panics
+    /// If the host has already started (the core only takes DMA mode before its first transfer).
+    pub fn with_dma(self, buffer: &'d mut [u8]) -> Self {
+        assert!(!self.inited, "otg-host: DMA must be set up before the host starts");
+        let channels = self.instance.state.channels.len().max(1);
+        let skip = buffer.as_ptr().align_offset(DMA_REGION_ALIGN).min(buffer.len());
+        let buffer = &mut buffer[skip..];
+        let size = (buffer.len().saturating_sub(DMA_REGION_ALIGN) / channels) & !(DMA_REGION_ALIGN - 1);
+        let fields = &self.instance.state.fields;
+        fields.dma_base.store(buffer.as_mut_ptr(), Ordering::Relaxed);
+        fields.dma_region_size.store(size, Ordering::Relaxed);
+        self
     }
 
     /// Waits until a connection has been stable for 100 ms (USB 2.0 §7.1.7.3, TATTDB).
@@ -607,6 +1386,35 @@ where
 
     fn init_host(&self) {
         let r = self.instance.regs;
+        let fields = &self.instance.state.fields;
+
+        // DMA needs an internal DMA, and a region per channel. The mode is chosen here, once:
+        // the core only takes GAHBCFG.DMAEN and HCFG.DESCDMA before its channels have been used.
+        let region_size = fields.dma_region_size.load(Ordering::Relaxed);
+        let has_dma = (r.hwcfg2().read().0 >> 3) & 0b11 == GHWCFG2_OTG_ARCH_INTERNAL_DMA;
+        let mode = if fields.dma_base.load(Ordering::Relaxed).is_null() || !has_dma {
+            DMA_NONE
+        } else if region_size < DMA_REGION_ALIGN {
+            warn!(
+                "otg-host: DMA buffer needs 512 B, and 512 B for each of {} channels, from a 512-byte boundary on: slave mode",
+                self.instance.state.channels.len()
+            );
+            DMA_NONE
+        } else if r.hwcfg4().read().0 & GHWCFG4_DESC_DMA != 0 {
+            DMA_DESC
+        } else {
+            DMA_BUFFER
+        };
+        fields.dma_mode.store(mode, Ordering::Relaxed);
+        let dma = mode != DMA_NONE;
+        debug!(
+            "otg-host: {} mode",
+            match mode {
+                DMA_DESC => "descriptor DMA",
+                DMA_BUFFER => "buffer DMA",
+                _ => "slave",
+            }
+        );
 
         // Ensure PHY clock is running (clear any power/clock gating).
         r.pcgcctl().write_value(Default::default());
@@ -617,13 +1425,41 @@ where
             w.set_fslspcs(if self.instance.phy_type.high_speed() { 0 } else { 1 });
         });
 
+        if mode == DMA_DESC {
+            // An empty periodic schedule: channels add themselves to the frame list while they
+            // have periodic transfers.
+            let list = fields.dma_base.load(Ordering::Relaxed) as *mut u32;
+            for i in 0..FRAME_LIST_LEN {
+                // SAFETY: the frame list is the start of the DMA memory, which the host owns.
+                unsafe { list.add(i).write_volatile(0) };
+            }
+            dcache::clean(list as *const u8, FRAME_LIST_LEN * 4);
+            r.hflbaddr().write(|w| w.set_hflbaddr(list as u32));
+            r.hcfg().modify(|w| {
+                w.set_descdma(true);
+                w.set_frlistlen(vals::FrameListLen::LEN64);
+                w.set_perschedena(true);
+            });
+        }
+
         // Configure FIFO sizes for host mode. Each TX FIFO gets a quarter of the FIFO RAM, at most
         // one high-speed bulk packet (512 bytes) for the non-periodic one and one 1024-byte
         // packet for the periodic one; the RX FIFO gets the rest.
-        let fields = &self.instance.state.fields;
-        let total = self.instance.fifo_depth_words;
+        //
+        // In DMA mode, the core keeps its per-channel DMA state at the end of the FIFO RAM, from
+        // GDFIFOCFG.EPINFOBASE on. Isochronous IN of 3 × 1024 bytes per microframe then needs an
+        // RX FIFO of about 700 words: with less, the core silently drops the start of some
+        // microframes' data (seen on STM32N6, with 952 words left for the FIFOs, at 696 words
+        // and not at 668). So the periodic TX FIFO only holds 512-byte packets in DMA mode.
+        // Cores before 2.91a don't have GDFIFOCFG: it reads 0.
+        let epinfo_base = (r.gdfifocfg().read() >> 16) as u16;
+        let total = if dma && epinfo_base != 0 {
+            epinfo_base.min(self.instance.fifo_depth_words)
+        } else {
+            self.instance.fifo_depth_words
+        };
         let nptx_size = (total / 4).min(128);
-        let ptx_size = (total / 4).min(256);
+        let ptx_size = (total / 4).min(if dma { 128 } else { 256 });
         let rx_size = total - nptx_size - ptx_size;
         fields.nptx_fifo_words.store(nptx_size, Ordering::Relaxed);
         fields.ptx_fifo_words.store(ptx_size, Ordering::Relaxed);
@@ -672,13 +1508,17 @@ where
             w.set_prtim(true); // Port interrupt
             w.set_hcim(true); // Host channel interrupt
             w.set_discint(true); // Disconnect interrupt
-            w.set_rxflvlm(true); // RX FIFO non-empty
-            w.set_sofm(true); // SOF required for periodic (interrupt/isochronous) transfers
+            w.set_rxflvlm(!dma); // RX FIFO non-empty; the DMA empties it in DMA mode
+            // SOF: unmasked while a periodic transfer needs it (see `enable_sof`).
         });
 
         // Enable global interrupt
         r.gahbcfg().write(|w| {
             w.set_gint(true);
+            if dma {
+                w.set_hbstlen(HBSTLEN_INCR4);
+                w.set_dmaen(true);
+            }
         });
     }
 }
@@ -731,8 +1571,12 @@ where
         endpoint: &EndpointInfo,
         split: Option<SplitInfo>,
     ) -> Result<Self::Pipe<T, D>, HostError> {
-        if endpoint.additional_transactions != 0 {
-            return Err(HostError::Other("high-speed additional transactions not supported"));
+        // High-bandwidth endpoints: the channel's multi count does the extra transactions, but the
+        // OUT direction would have to queue several packets per microframe in the TX FIFO.
+        if endpoint.additional_transactions != 0 && !(T::ep_type() == EndpointType::Isochronous && D::is_in()) {
+            return Err(HostError::Other(
+                "high-speed additional transactions only supported for isochronous IN",
+            ));
         }
 
         let ep_number = endpoint.addr.index() as u8;
@@ -751,6 +1595,24 @@ where
             }
         }
 
+        // DMA mode: every packet goes through the channel's bounce buffer, but those of
+        // isochronous IN pipes, whose streams receive into their ring. A single isochronous
+        // IN transfer fails if its packet doesn't fit.
+        if self.state.fields.dma_mode.load(Ordering::Relaxed) != DMA_NONE
+            && !(T::ep_type() == EndpointType::Isochronous && D::is_in())
+            && max_packet_size as usize
+                > self
+                    .state
+                    .fields
+                    .dma_region_size
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(DMA_BOUNCE_OFFSET)
+        {
+            return Err(HostError::Other(
+                "max packet size larger than the DMA buffer per channel",
+            ));
+        }
+
         // Read root-port speed from port_speed atomic (stored by ISR)
         let speed_code = self.state.fields.port_speed.load(Ordering::Acquire);
 
@@ -766,6 +1628,13 @@ where
             }
             Some(split) => split.device_speed() == SplitSpeed::Low,
             None => speed_code == 1,
+        };
+
+        // In microframes at high speed, like the frame number the core counts: frames otherwise.
+        let interval = if speed_code == 2 {
+            endpoint.interval.microframes()
+        } else {
+            endpoint.interval.frames()
         };
 
         let max_ch = self.state.channels.len();
@@ -786,7 +1655,8 @@ where
                     device_generation: self.state.fields.device_generation[addr as usize].load(Ordering::Acquire),
                     ep_number,
                     max_packet_size,
-                    interval_frames: endpoint.interval.frames().clamp(1, FRAME_MASK as u32 / 2) as u16,
+                    transactions: 1 + endpoint.additional_transactions.min(2),
+                    interval_frames: interval.clamp(1, FRAME_MASK as u32 / 2) as u16,
                     next_frame: None,
                     is_low_speed,
                     data_toggle: false,
@@ -1033,7 +1903,9 @@ where
     device_generation: u8,
     ep_number: u8,
     max_packet_size: u16,
-    /// Isochronous pipes: the service interval.
+    /// Transactions per (micro)frame: 2 or 3 for high-bandwidth isochronous IN, else 1.
+    transactions: u8,
+    /// Periodic pipes: the service interval, in microframes at high speed, else in frames.
     interval_frames: u16,
     /// Isochronous pipes: the frame of the next service interval.
     next_frame: Option<u16>,
@@ -1117,6 +1989,14 @@ where
             });
         }
 
+        // Take it off the periodic schedule.
+        if self.state.fields.dma_mode.load(Ordering::Relaxed) == DMA_DESC
+            && matches!(T::ep_type(), EndpointType::Interrupt | EndpointType::Isochronous)
+        {
+            // SAFETY: descriptor DMA mode has a frame list.
+            unsafe { frame_list_update(&self.state, ch, 0, 1, false) };
+        }
+
         // Mask this channel's interrupt so the ISR won't deliver stale
         // results to whatever gets allocated at this index next.
         self.state.mutex.lock(|| {
@@ -1139,6 +2019,62 @@ where
     D: pipe::Direction,
     M: SharedRawMutex,
 {
+    /// Bytes an isochronous IN pipe receives per service interval at most.
+    fn iso_transfer_size(&self) -> u16 {
+        self.max_packet_size * self.transactions as u16
+    }
+
+    /// Data PID of the first isochronous packet in a (micro)frame: a high-bandwidth endpoint sends
+    /// DATA2, DATA1, DATA0 for 3 packets and DATA1, DATA0 for 2 (USB 2.0 §5.9.2). Full-speed and
+    /// other isochronous packets are DATA0.
+    fn iso_dpid(&self) -> u8 {
+        match self.transactions {
+            3 => vals::Dpid::DATA2,
+            2 => vals::Dpid::DATA1,
+            _ => vals::Dpid::DATA0,
+        }
+        .to_bits()
+    }
+
+    /// How the core moves the data: [`DMA_NONE`], [`DMA_BUFFER`] or [`DMA_DESC`].
+    fn dma_mode(&self) -> u8 {
+        self.state.fields.dma_mode.load(Ordering::Relaxed)
+    }
+
+    /// The core moves the data by DMA.
+    fn dma(&self) -> bool {
+        self.dma_mode() != DMA_NONE
+    }
+
+    /// The device is a high-speed device. The driver reaches devices at the speed of the root
+    /// port only.
+    fn high_speed(&self) -> bool {
+        self.state.fields.port_speed.load(Ordering::Relaxed) == 2
+    }
+
+    /// DMA mode: this channel's region of the DMA memory.
+    fn dma_region(&self) -> *mut u8 {
+        let fields = &self.state.fields;
+        let size = fields.dma_region_size.load(Ordering::Relaxed);
+        let base = fields.dma_base.load(Ordering::Relaxed);
+        base.wrapping_add(DMA_REGION_ALIGN + self.index * size)
+    }
+
+    /// DMA mode: this channel's bounce buffer, and its size.
+    fn bounce(&self) -> (*mut u8, usize) {
+        let size = self.state.fields.dma_region_size.load(Ordering::Relaxed);
+        (
+            self.dma_region().wrapping_add(DMA_BOUNCE_OFFSET),
+            size.saturating_sub(DMA_BOUNCE_OFFSET),
+        )
+    }
+
+    fn set_dma_address(&self, addr: *const u8) {
+        self.regs
+            .hcdma(self.index)
+            .write_value(crate::otg_v1::regs::Hcdma(addr as u32));
+    }
+
     fn abort_guard(&self) -> AbortGuard<'d> {
         let channels: &'d [ChannelState] = self.state.channels;
         AbortGuard {
@@ -1154,9 +2090,8 @@ where
     /// After a dropped transfer, it's what the hardware got to: the device may have acknowledged
     /// some of its packets.
     async fn next_dpid(&mut self) -> Result<u8, PipeError> {
-        // Full-speed isochronous packets are always DATA0.
         if T::ep_type() == EndpointType::Isochronous {
-            return Ok(vals::Dpid::DATA0.to_bits());
+            return Ok(self.iso_dpid());
         }
         if self.toggle_lost {
             self.halt_channel().await?;
@@ -1171,6 +2106,16 @@ where
         .to_bits())
     }
 
+    /// In descriptor DMA mode, the core takes an isochronous channel's descriptor from a list
+    /// indexed by the (micro)frame, a frame ahead: a single transfer would need a list of its
+    /// own. Only the streams of [`UsbPipe::into_reader`] and [`UsbPipe::into_writer`] have one.
+    fn check_single_iso(&self) -> Result<(), PipeError> {
+        if T::ep_type() == EndpointType::Isochronous && self.dma_mode() == DMA_DESC {
+            return Err(PipeError::Unsupported);
+        }
+        Ok(())
+    }
+
     /// Isochronous pipes: waits until the frame before the next service interval, so a
     /// transaction set up now goes out in it.
     ///
@@ -1181,22 +2126,24 @@ where
         let r = self.regs;
         let interval = self.interval_frames;
         let mut target = self.next_frame;
+        let lead: u16 = 1;
         poll_fn(|cx| {
             let ch_state = &self.state.channels[self.index];
             ch_state.waker.register(cx.waker());
             ch_state.wait_sof.store(true, Ordering::Release);
+            enable_sof(r);
             let now = r.hfnum().read().frnum();
-            let t = *target.get_or_insert(now.wrapping_add(1) & FRAME_MASK);
+            let t = *target.get_or_insert(now.wrapping_add(lead) & FRAME_MASK);
             let ahead = t.wrapping_sub(now) & FRAME_MASK;
-            if ahead == 0 || ahead > FRAME_MASK / 2 {
+            if ahead < lead || ahead > FRAME_MASK / 2 {
                 // Missed it: the next one, as many intervals later as it takes.
-                let late = now.wrapping_sub(t) & FRAME_MASK;
-                let next = t.wrapping_add((late / interval + 1) * interval) & FRAME_MASK;
+                let late = now.wrapping_add(lead).wrapping_sub(t) & FRAME_MASK;
+                let next = t.wrapping_add(late.div_ceil(interval) * interval) & FRAME_MASK;
                 target = Some(next);
-                if next.wrapping_sub(now) & FRAME_MASK > 1 {
+                if next.wrapping_sub(now) & FRAME_MASK > lead {
                     return Poll::Pending;
                 }
-            } else if ahead > 1 {
+            } else if ahead > lead {
                 return Poll::Pending;
             }
             ch_state.wait_sof.store(false, Ordering::Release);
@@ -1249,7 +2196,7 @@ where
             // Multi-Count must be ≥ 1 per the DWC2 programming guide; MC = 0 is
             // reserved even for non-periodic channels where the field has no
             // scheduling meaning.
-            w.set_mcnt(1);
+            w.set_mcnt(if is_periodic { self.transactions } else { 1 });
             if is_periodic {
                 // Schedule on the opposite frame parity so the transfer starts on the next SOF.
                 let current_frame = r.hfnum().read().frnum();
@@ -1264,20 +2211,36 @@ where
             w.set_dpid(dpid);
         });
 
-        // Enable channel interrupt mask
-        r.hcintmsk(ch).write(|w| {
-            w.set_xfrcm(true);
-            w.set_chhm(true);
-            w.set_stallm(true);
-            w.set_nakm(true);
-            // HCINTMSK bit 6: NYET response (HS bulk OUT PING protocol).
-            // Named `nyet` (no `m` suffix) in the PAC.
-            w.set_nyet(true);
-            w.set_txerrm(true);
-            w.set_bberrm(true);
-            w.set_frmorm(true);
-            w.set_dterrm(true);
-        });
+        // Enable channel interrupt mask. In DMA mode, the channel halts at the end of every
+        // transfer, and after anything the software has to handle: the CHH comes with the
+        // status bits.
+        if self.dma_mode() == DMA_DESC {
+            // The core halts the channel after errors, AHB errors included. Isochronous
+            // channels keep running after a descriptor: they interrupt when one is done.
+            r.hcintmsk(ch).write(|w| {
+                w.set_chhm(true);
+                w.set_xfrcm(ep_type == EndpointType::Isochronous);
+            });
+        } else if self.dma() {
+            r.hcintmsk(ch).write(|w| {
+                w.set_chhm(true);
+                w.0 |= HCINT_AHBERR_MASK;
+            });
+        } else {
+            r.hcintmsk(ch).write(|w| {
+                w.set_xfrcm(true);
+                w.set_chhm(true);
+                w.set_stallm(true);
+                w.set_nakm(true);
+                // HCINTMSK bit 6: NYET response (HS bulk OUT PING protocol).
+                // Named `nyet` (no `m` suffix) in the PAC.
+                w.set_nyet(true);
+                w.set_txerrm(true);
+                w.set_bberrm(true);
+                w.set_frmorm(true);
+                w.set_dterrm(true);
+            });
+        }
 
         // Enable this channel in HAINTMSK (critical section guards the RMW against concurrent alloc_pipe)
         self.state.mutex.lock(|| {
@@ -1306,6 +2269,11 @@ where
     async fn enable_in_channel(&self) {
         let r = self.regs;
         let ch = self.index;
+        if self.dma() {
+            // The DMA posts the requests itself.
+            self.enable_channel();
+            return;
+        }
         loop {
             // The interrupt handler posts requests too.
             let posted = critical_section::with(|_| {
@@ -1340,16 +2308,23 @@ where
             });
             // The disable request needs a free entry in the request queue. While there is
             // none, flush the channel's posted requests, which frees some (RM0090 §35.13.5,
-            // "Halting a channel").
-            while !critical_section::with(|_| {
-                let space = queue_space(r, ch) > 0;
+            // "Halting a channel"). In DMA mode, the core takes it as is.
+            if self.dma() {
                 r.hcchar(ch).modify(|w| {
-                    w.set_chena(space);
+                    w.set_chena(true);
                     w.set_chdis(true);
                 });
-                space
-            }) {
-                yield_now().await;
+            } else {
+                while !critical_section::with(|_| {
+                    let space = queue_space(r, ch) > 0;
+                    r.hcchar(ch).modify(|w| {
+                        w.set_chena(space);
+                        w.set_chdis(true);
+                    });
+                    space
+                }) {
+                    yield_now().await;
+                }
             }
             loop {
                 let events = self.wait_for_result().await;
@@ -1462,6 +2437,487 @@ where
         }
     }
 
+    /// DMA mode: reduce the status bits of a halted channel to one action.
+    ///
+    /// The bits come in together when the channel halts. A completed transfer can carry the NAK
+    /// or NYET bits of the retries the core did by itself, so completion goes first, as in
+    /// Linux' dwc2 driver.
+    fn classify_dma_events(events: u16) -> ChannelEvent {
+        if events & EV_DISCONNECT != 0 {
+            ChannelEvent::Error(PipeError::Disconnected)
+        } else if events & EV_XFRC != 0 {
+            ChannelEvent::Complete
+        } else if events & EV_STALL != 0 {
+            ChannelEvent::Error(PipeError::Stall)
+        } else if events & EV_AHBERR != 0 {
+            error!("otg-host: DMA AHB error, is the buffer in memory the DMA can reach?");
+            ChannelEvent::Error(PipeError::BadResponse)
+        } else if events & EV_TXERR != 0 {
+            ChannelEvent::XactErr
+        } else if events & EV_BBERR != 0 {
+            ChannelEvent::Error(PipeError::Babble)
+        } else if events & EV_FRMOR != 0 {
+            ChannelEvent::Error(PipeError::BadResponse)
+        } else if events & EV_DTERR != 0 {
+            ChannelEvent::Error(PipeError::DataToggleError)
+        } else if events & EV_NYET != 0 {
+            ChannelEvent::Nyet
+        } else if events & EV_NAK != 0 {
+            ChannelEvent::Nak
+        } else if events & EV_CHH != 0 {
+            // A periodic transfer the core couldn't fit into its (micro)frame.
+            ChannelEvent::Halted
+        } else {
+            ChannelEvent::None
+        }
+    }
+
+    /// DMA mode: [`do_out_transfer_inner`](Self::do_out_transfer_inner).
+    ///
+    /// The data goes through the channel's bounce buffer, as much of it at a time as fits in
+    /// whole packets. The core retries NAKed control and bulk packets, and sends PINGs after
+    /// NYETs, by itself; the channel halts for everything else. HCTSIZ then holds how many
+    /// packets went through and the next PID, and the transfer resumes after them.
+    async fn do_out_transfer_dma(&mut self, ep_type: EndpointType, data: &[u8], dpid: u8) -> Result<(), PipeError> {
+        let r = self.regs;
+        let ch = self.index;
+        let mps = self.max_packet_size as usize;
+        let (bounce, bounce_size) = self.bounce();
+        let chunk_max = if mps <= bounce_size {
+            bounce_size / mps * mps
+        } else if data.len() <= bounce_size {
+            bounce_size
+        } else {
+            // A packet can't be split.
+            return Err(PipeError::BufferOverflow);
+        };
+
+        let mut offset = 0;
+        let mut dpid = dpid;
+        let mut do_ping = false;
+        let mut xact_errors = 0;
+        loop {
+            let len = (data.len() - offset).min(chunk_max);
+            let pkts = len.div_ceil(mps).max(1);
+            self.halt_channel().await?;
+            // SAFETY: the bounce buffer is this channel's, the channel is halted, and `len` fits.
+            unsafe { core::ptr::copy_nonoverlapping(data[offset..].as_ptr(), bounce, len) };
+            dcache::clean(bounce, len);
+
+            // Packets of this chunk the device has acknowledged.
+            let mut done = 0;
+            loop {
+                if self.is_removed() {
+                    return Err(PipeError::Disconnected);
+                }
+                self.halt_channel().await?;
+                let sent = (done * mps).min(len);
+                self.configure_channel(false, ep_type, (pkts - done) as u16, (len - sent) as u32, dpid);
+                if do_ping {
+                    r.hctsiz(ch).modify(|w| w.set_doping(true));
+                }
+                self.set_dma_address(bounce.wrapping_add(sent));
+                self.enable_channel();
+                do_ping = false;
+
+                let events = self.wait_for_result().await;
+                match Self::classify_dma_events(events) {
+                    ChannelEvent::Complete => {
+                        xact_errors = 0;
+                        if (pkts - done) % 2 == 1 {
+                            dpid = toggle_dpid(dpid);
+                        }
+                        break;
+                    }
+                    ChannelEvent::XactErr
+                        if ep_type == EndpointType::Isochronous || xact_errors + 1 >= MAX_XACT_ERRORS =>
+                    {
+                        return Err(PipeError::BadResponse);
+                    }
+                    ev @ (ChannelEvent::Nak
+                    | ChannelEvent::Nyet
+                    | ChannelEvent::Halted
+                    | ChannelEvent::None
+                    | ChannelEvent::XactErr) => {
+                        match ev {
+                            ChannelEvent::Nyet => do_ping = true,
+                            ChannelEvent::XactErr => xact_errors += 1,
+                            ChannelEvent::Nak => xact_errors = 0,
+                            _ => {}
+                        }
+                        self.halt_channel().await?;
+                        let hctsiz = r.hctsiz(ch).read();
+                        done = pkts - (hctsiz.pktcnt() as usize).min(pkts - done);
+                        dpid = hctsiz.dpid();
+                        yield_now().await;
+                    }
+                    ChannelEvent::Error(e) => return Err(e),
+                }
+            }
+
+            offset += len;
+            if offset >= data.len() {
+                return Ok(());
+            }
+        }
+    }
+
+    /// DMA mode: [`do_in_transfer_inner`](Self::do_in_transfer_inner).
+    ///
+    /// The DMA writes whole packets, so the data goes through the channel's bounce buffer, as
+    /// many packets at a time as fit. The core retries NAKed control and bulk packets by itself;
+    /// the channel halts for everything else.
+    async fn do_in_transfer_dma(
+        &mut self,
+        ep_type: EndpointType,
+        buf: &mut [u8],
+        dpid: u8,
+    ) -> Result<usize, PipeError> {
+        let r = self.regs;
+        let ch = self.index;
+        let mps = self.max_packet_size as usize;
+        let (bounce, bounce_size) = self.bounce();
+        let is_periodic = matches!(ep_type, EndpointType::Interrupt | EndpointType::Isochronous);
+
+        let mut received = 0;
+        let mut dpid = dpid;
+        let mut xact_errors = 0;
+        loop {
+            let want = buf.len() - received;
+            // The transfer size of an IN transfer is whole packets.
+            let (pkts, xfer) = match ep_type {
+                EndpointType::Isochronous => (self.transactions as usize, self.iso_transfer_size() as usize),
+                EndpointType::Interrupt => (1, mps),
+                _ => {
+                    let pkts = want.div_ceil(mps).clamp(1, (bounce_size / mps).max(1));
+                    (pkts, pkts * mps)
+                }
+            };
+            if xfer > bounce_size {
+                return Err(PipeError::BufferOverflow);
+            }
+
+            if self.is_removed() {
+                return Err(PipeError::Disconnected);
+            }
+            self.halt_channel().await?;
+            // Dirty lines would overwrite what the DMA writes once they're evicted.
+            dcache::invalidate(bounce, xfer);
+            self.configure_channel(true, ep_type, pkts as u16, xfer as u32, dpid);
+            self.set_dma_address(bounce);
+            self.enable_channel();
+
+            let events = self.wait_for_result().await;
+            let (n, complete) = match Self::classify_dma_events(events) {
+                ChannelEvent::Complete => {
+                    xact_errors = 0;
+                    (xfer.saturating_sub(r.hctsiz(ch).read().xfrsiz() as usize), true)
+                }
+                ChannelEvent::XactErr if ep_type == EndpointType::Isochronous || xact_errors + 1 >= MAX_XACT_ERRORS => {
+                    return Err(PipeError::BadResponse);
+                }
+                ev @ (ChannelEvent::Nak
+                | ChannelEvent::Nyet
+                | ChannelEvent::Halted
+                | ChannelEvent::None
+                | ChannelEvent::XactErr) => {
+                    match ev {
+                        ChannelEvent::XactErr => xact_errors += 1,
+                        ChannelEvent::Nak => xact_errors = 0,
+                        _ => {}
+                    }
+                    self.halt_channel().await?;
+                    // The packets that came in before the halt, and the PID of the next one.
+                    let hctsiz = r.hctsiz(ch).read();
+                    if ep_type != EndpointType::Isochronous {
+                        dpid = hctsiz.dpid();
+                    }
+                    yield_now().await;
+                    let got = if is_periodic {
+                        0
+                    } else {
+                        xfer.saturating_sub(hctsiz.xfrsiz() as usize)
+                    };
+                    (got, false)
+                }
+                ChannelEvent::Error(e) => return Err(e),
+            };
+
+            if n > 0 {
+                // Drop what the CPU may have fetched while the DMA wrote.
+                dcache::invalidate(bounce, n);
+                if n > want {
+                    return Err(PipeError::BufferOverflow);
+                }
+                // SAFETY: the DMA wrote `n` bytes to the bounce buffer, and they fit in `buf`.
+                unsafe { core::ptr::copy_nonoverlapping(bounce, buf[received..].as_mut_ptr(), n) };
+                received += n;
+            }
+            if complete {
+                // A short packet ends the transfer, as does a full buffer.
+                if is_periodic || n < xfer || received == buf.len() {
+                    return Ok(received);
+                }
+                dpid = r.hctsiz(ch).read().dpid();
+            }
+        }
+    }
+
+    /// Descriptor DMA: where in this channel's region the descriptor and the `len` bytes of
+    /// data of a transfer go; `None` if they don't fit.
+    fn desc_layout(&self, len: usize) -> Option<DescLayout> {
+        let size = self.state.fields.dma_region_size.load(Ordering::Relaxed);
+        (DMA_BOUNCE_OFFSET + len <= size).then_some(DescLayout {
+            desc: 0,
+            data: DMA_BOUNCE_OFFSET,
+        })
+    }
+
+    /// Descriptor DMA: run one descriptor of `len` bytes from or to the bounce buffer, and wait
+    /// until the core is done with it. Returns the channel events, and the descriptor's status
+    /// quadlet as the core wrote it back.
+    ///
+    /// The core retries NAKed and failed control and bulk transactions by itself, and halts the
+    /// channel when the descriptor is done, or after a STALL, babble or three transaction
+    /// errors in a row. Interrupt transfers go on the periodic schedule, in the frames of the
+    /// endpoint's interval.
+    async fn run_desc(
+        &mut self,
+        ep_type: EndpointType,
+        dir_in: bool,
+        layout: DescLayout,
+        len: usize,
+        dpid: u8,
+    ) -> Result<(u16, u32), PipeError> {
+        let r = self.regs;
+        let ch = self.index;
+        let data = self.dma_region().wrapping_add(layout.data);
+        let desc = self.dma_region().wrapping_add(layout.desc) as *mut u32;
+        let high_speed = self.high_speed();
+
+        self.halt_channel().await?;
+        let setup = ep_type == EndpointType::Control && dpid == vals::Dpid::SETUP.to_bits();
+        // SAFETY: the descriptor is this channel's, and the channel is halted.
+        unsafe {
+            desc.add(1).write_volatile(data as u32);
+            desc.write_volatile(DESC_A | DESC_IOC | DESC_EOL | if setup { DESC_SUP } else { 0 } | len as u32);
+        }
+        dcache::clean(desc as *const u8, 8);
+        self.configure_channel(dir_in, ep_type, 1, 0, dpid);
+
+        // The (micro)frames of the periodic schedule, and the frame list entries.
+        let interval = self.interval_frames as usize;
+        let periodic = match ep_type {
+            EndpointType::Interrupt => {
+                let every = if high_speed { interval.div_ceil(8) } else { interval };
+                // Frame list entries go in powers of two.
+                let every = 1 << every.clamp(1, FRAME_LIST_LEN).ilog2();
+                Some((0, every, schedule_info(interval as u16, high_speed)))
+            }
+            _ => None,
+        };
+        r.hctsiz(ch).write(|w| {
+            w.set_dpid(dpid);
+            w.set_ntdl(0);
+            w.set_schedinfo(periodic.map_or(0, |(_, _, s)| s));
+        });
+        if let Some((first, every, _)) = periodic {
+            // SAFETY: descriptor DMA mode has a frame list.
+            unsafe { frame_list_update(&self.state, ch, first, every, true) };
+        }
+        r.hcdma(ch).write_value(crate::otg_v1::regs::Hcdma(desc as u32));
+        self.enable_channel();
+
+        let events = self.wait_for_result().await;
+        if let Some((first, every, _)) = periodic {
+            // SAFETY: as above.
+            unsafe { frame_list_update(&self.state, ch, first, every, false) };
+        }
+        dcache::invalidate(desc as *const u8, 8);
+        // SAFETY: the core is done with the descriptor.
+        let status = unsafe { desc.read_volatile() };
+        Ok((events, status))
+    }
+
+    /// Descriptor DMA: reduce the events and the descriptor status of a transfer to one action.
+    fn classify_desc_events(events: u16, status: u32) -> ChannelEvent {
+        if events & EV_DISCONNECT != 0 {
+            ChannelEvent::Error(PipeError::Disconnected)
+        } else if events & EV_XFRC != 0 && status & (DESC_A | DESC_STS_MASK) == 0 {
+            ChannelEvent::Complete
+        } else if events & EV_STALL != 0 {
+            ChannelEvent::Error(PipeError::Stall)
+        } else if events & EV_AHBERR != 0 {
+            error!("otg-host: DMA AHB error, is the buffer in memory the DMA can reach?");
+            ChannelEvent::Error(PipeError::BadResponse)
+        } else if events & (EV_XCS_XACT | EV_BNA) != 0 {
+            ChannelEvent::Error(PipeError::BadResponse)
+        } else if events & EV_BBERR != 0 {
+            ChannelEvent::Error(PipeError::Babble)
+        } else if events & EV_DTERR != 0 {
+            ChannelEvent::Error(PipeError::DataToggleError)
+        } else if events & EV_FRMOR != 0 {
+            ChannelEvent::Error(PipeError::BadResponse)
+        } else if events & EV_TXERR != 0 || status & DESC_STS_MASK != 0 {
+            ChannelEvent::XactErr
+        } else if events & EV_NYET != 0 {
+            ChannelEvent::Nyet
+        } else if events & EV_NAK != 0 {
+            ChannelEvent::Nak
+        } else if events & EV_CHH != 0 {
+            ChannelEvent::Halted
+        } else {
+            ChannelEvent::None
+        }
+    }
+
+    /// Descriptor DMA: [`do_out_transfer_inner`](Self::do_out_transfer_inner). The data goes
+    /// through the bounce buffer, as much of it at a time as fits in whole packets.
+    async fn do_out_transfer_desc(&mut self, ep_type: EndpointType, data: &[u8], dpid: u8) -> Result<(), PipeError> {
+        let r = self.regs;
+        let ch = self.index;
+        let mps = self.max_packet_size as usize;
+        let (_, bounce_size) = self.bounce();
+        let is_periodic = matches!(ep_type, EndpointType::Interrupt | EndpointType::Isochronous);
+        let chunk_max = if mps <= bounce_size {
+            bounce_size / mps * mps
+        } else if data.len() <= bounce_size {
+            bounce_size
+        } else {
+            return Err(PipeError::BufferOverflow);
+        };
+
+        let mut offset = 0;
+        let mut dpid = dpid;
+        let mut xact_errors = 0;
+        loop {
+            if self.is_removed() {
+                return Err(PipeError::Disconnected);
+            }
+            let len = (data.len() - offset).min(chunk_max);
+            let layout = self.desc_layout(len).ok_or(PipeError::BufferOverflow)?;
+            let bounce = self.dma_region().wrapping_add(layout.data);
+            self.halt_channel().await?;
+            // SAFETY: the region is this channel's, the channel is halted, and `len` fits.
+            unsafe { core::ptr::copy_nonoverlapping(data[offset..].as_ptr(), bounce, len) };
+            dcache::clean(bounce, len);
+
+            let (events, status) = self.run_desc(ep_type, false, layout, len, dpid).await?;
+            match Self::classify_desc_events(events, status) {
+                ChannelEvent::Complete => {
+                    xact_errors = 0;
+                    offset += len;
+                    if offset >= data.len() {
+                        return Ok(());
+                    }
+                    dpid = r.hctsiz(ch).read().dpid();
+                }
+                ChannelEvent::XactErr if ep_type == EndpointType::Isochronous || xact_errors + 1 >= MAX_XACT_ERRORS => {
+                    return Err(PipeError::BadResponse);
+                }
+                // Periodic transfers halt on NAK; try again in the next service interval.
+                ev @ (ChannelEvent::Nak
+                | ChannelEvent::Nyet
+                | ChannelEvent::Halted
+                | ChannelEvent::None
+                | ChannelEvent::XactErr)
+                    if is_periodic =>
+                {
+                    match ev {
+                        ChannelEvent::XactErr => xact_errors += 1,
+                        ChannelEvent::Nak => xact_errors = 0,
+                        _ => {}
+                    }
+                    yield_now().await;
+                }
+                ChannelEvent::Error(e) => return Err(e),
+                _ => return Err(PipeError::BadResponse),
+            }
+        }
+    }
+
+    /// Descriptor DMA: [`do_in_transfer_inner`](Self::do_in_transfer_inner). The DMA writes
+    /// whole packets, so the data goes through the bounce buffer, as many packets at a time as
+    /// fit.
+    async fn do_in_transfer_desc(
+        &mut self,
+        ep_type: EndpointType,
+        buf: &mut [u8],
+        dpid: u8,
+    ) -> Result<usize, PipeError> {
+        let r = self.regs;
+        let ch = self.index;
+        let mps = self.max_packet_size as usize;
+        let (_, bounce_size) = self.bounce();
+        let is_periodic = ep_type == EndpointType::Interrupt;
+
+        let mut received = 0;
+        let mut dpid = dpid;
+        let mut xact_errors = 0;
+        loop {
+            if self.is_removed() {
+                return Err(PipeError::Disconnected);
+            }
+            let want = buf.len() - received;
+            // An IN descriptor is whole packets.
+            let xfer = match ep_type {
+                EndpointType::Interrupt => mps,
+                _ => want.div_ceil(mps).clamp(1, (bounce_size / mps).max(1)) * mps,
+            };
+            if xfer > bounce_size {
+                return Err(PipeError::BufferOverflow);
+            }
+            let layout = self.desc_layout(xfer).ok_or(PipeError::BufferOverflow)?;
+            let bounce = self.dma_region().wrapping_add(layout.data);
+            self.halt_channel().await?;
+            // Dirty lines would overwrite what the DMA writes once they're evicted.
+            dcache::invalidate(bounce, xfer);
+
+            let (events, status) = self.run_desc(ep_type, true, layout, xfer, dpid).await?;
+            match Self::classify_desc_events(events, status) {
+                ChannelEvent::Complete => {
+                    xact_errors = 0;
+                    let n = xfer - ((status & DESC_NBYTES_MASK) as usize).min(xfer);
+                    if n > 0 {
+                        // Drop what the CPU may have fetched while the DMA wrote.
+                        dcache::invalidate(bounce, n);
+                        if n > want {
+                            return Err(PipeError::BufferOverflow);
+                        }
+                        // SAFETY: the DMA wrote `n` bytes to the bounce buffer, and they fit.
+                        unsafe { core::ptr::copy_nonoverlapping(bounce, buf[received..].as_mut_ptr(), n) };
+                        received += n;
+                    }
+                    // A short packet ends the transfer, as does a full buffer.
+                    if is_periodic || n < xfer || received == buf.len() {
+                        return Ok(received);
+                    }
+                    dpid = r.hctsiz(ch).read().dpid();
+                }
+                ChannelEvent::XactErr if ep_type == EndpointType::Isochronous || xact_errors + 1 >= MAX_XACT_ERRORS => {
+                    return Err(PipeError::BadResponse);
+                }
+                // Periodic transfers halt on NAK; try again in the next service interval.
+                ev @ (ChannelEvent::Nak
+                | ChannelEvent::Nyet
+                | ChannelEvent::Halted
+                | ChannelEvent::None
+                | ChannelEvent::XactErr)
+                    if is_periodic =>
+                {
+                    match ev {
+                        ChannelEvent::XactErr => xact_errors += 1,
+                        ChannelEvent::Nak => xact_errors = 0,
+                        _ => {}
+                    }
+                    yield_now().await;
+                }
+                ChannelEvent::Error(e) => return Err(e),
+                _ => return Err(PipeError::BadResponse),
+            }
+        }
+    }
+
     /// Execute an OUT transfer on this channel, retrying indefinitely on NAK/NYET.
     ///
     /// Per USB spec, NAK is a legitimate "try again" response with no
@@ -1483,6 +2939,11 @@ where
     async fn do_out_transfer_inner(&mut self, ep_type: EndpointType, data: &[u8], dpid: u8) -> Result<(), PipeError> {
         if self.is_removed() {
             return Err(PipeError::Disconnected);
+        }
+        match self.dma_mode() {
+            DMA_DESC => return self.do_out_transfer_desc(ep_type, data, dpid).await,
+            DMA_BUFFER => return self.do_out_transfer_dma(ep_type, data, dpid).await,
+            _ => {}
         }
         let r = self.regs;
         let ch = self.index;
@@ -1596,15 +3057,24 @@ where
         if self.is_removed() {
             return Err(PipeError::Disconnected);
         }
+        match self.dma_mode() {
+            DMA_DESC => return self.do_in_transfer_desc(ep_type, buf, dpid).await,
+            DMA_BUFFER => return self.do_in_transfer_dma(ep_type, buf, dpid).await,
+            _ => {}
+        }
         // For interrupt/isochronous endpoints, only request one packet per transfer.
         // The device sends at most one packet per (micro)frame.
         let is_periodic = matches!(ep_type, EndpointType::Interrupt | EndpointType::Isochronous);
-        let xfer_size = if is_periodic {
+        let xfer_size = if ep_type == EndpointType::Isochronous {
+            (buf.len() as u32).min(self.iso_transfer_size() as u32)
+        } else if is_periodic {
             (buf.len() as u32).min(self.max_packet_size as u32)
         } else {
             buf.len() as u32
         };
-        let pktcnt: u16 = if is_periodic {
+        let pktcnt: u16 = if ep_type == EndpointType::Isochronous {
+            xfer_size.div_ceil(self.max_packet_size as u32).max(1) as u16
+        } else if is_periodic {
             1
         } else if buf.is_empty() {
             1
@@ -1665,6 +3135,7 @@ where
     }
 
     async fn write_transfer(&mut self, buf: &[u8]) -> Result<(), PipeError> {
+        self.check_single_iso()?;
         let dpid = self.next_dpid().await?;
         if T::ep_type() == EndpointType::Isochronous {
             self.wait_service_interval().await;
@@ -1755,7 +3226,7 @@ where
     }
 }
 
-impl<T, D, M> UsbPipe<T, D> for Channel<'_, T, D, M>
+impl<'d, T, D, M> UsbPipe<T, D> for Channel<'d, T, D, M>
 where
     T: pipe::Type,
     D: pipe::Direction,
@@ -1791,11 +3262,13 @@ where
     where
         D: pipe::IsIn,
     {
+        self.check_single_iso()?;
         let dpid = self.next_dpid().await?;
         let mps = self.max_packet_size as usize;
-        // A periodic transfer is a single packet.
+        // A periodic transfer is what the endpoint sends in one service interval.
         let max = match T::ep_type() {
-            EndpointType::Interrupt | EndpointType::Isochronous => buf.len().min(mps),
+            EndpointType::Interrupt => buf.len().min(mps),
+            EndpointType::Isochronous => buf.len().min(self.iso_transfer_size() as usize),
             _ => buf.len(),
         };
         if T::ep_type() == EndpointType::Isochronous {
@@ -1848,7 +3321,7 @@ where
     }
 
     type Reader<'r>
-        = UsbPipeRequestReader<'r, T, D, Self>
+        = OtgPipeReader<'d, 'r, T, D, M>
     where
         Self: 'r,
         T: pipe::IsBulkOrIsochronous,
@@ -1860,12 +3333,17 @@ where
         T: pipe::IsBulkOrIsochronous,
         D: pipe::IsIn,
     {
-        let max_len = self.max_packet_size as usize;
-        Ok(UsbPipeRequestReader::new(self, ring, max_len))
+        if T::ep_type() != EndpointType::Isochronous {
+            let max_len = self.max_packet_size as usize;
+            return Ok(OtgPipeReader(ReaderKind::Request(UsbPipeRequestReader::new(
+                self, ring, max_len,
+            ))));
+        }
+        Ok(OtgPipeReader(ReaderKind::Iso(IsoReader::new(self, ring)?)))
     }
 
     type Writer<'r>
-        = UsbPipeRequestWriter<'r, T, D, Self>
+        = OtgPipeWriter<'d, 'r, T, D, M>
     where
         Self: 'r,
         T: pipe::IsBulkOrIsochronous,
@@ -1877,7 +3355,7 @@ where
         T: pipe::IsBulkOrIsochronous,
         D: pipe::IsOut,
     {
-        Ok(UsbPipeRequestWriter::new(self, ring))
+        OtgPipeWriter::new(self, ring)
     }
 }
 
@@ -1915,7 +3393,656 @@ async fn with_timeout<R>(
 const MAX_XACT_ERRORS: u8 = 3;
 
 /// Frame numbers wrap around at this (HFNUM.FRNUM).
+/// Bulk or isochronous IN stream of the OTG host, see [`UsbPipe::into_reader`].
+///
+/// On a bulk pipe, each [`next`](UsbPipeReader::next) is one
+/// [`request_in`](UsbPipe::request_in), as with [`UsbPipeRequestReader`]. The rest is about
+/// isochronous pipes.
+///
+/// The packets land in the slots of the ring. Each slot takes the bytes of one service interval
+/// (the max packet size, times the transactions per microframe) plus 4, rounded up to a
+/// multiple of 4, or of 32 with DMA; the ring needs at least 3 slots. One slot always stays
+/// free, so a ring of `n` slots buffers `n - 1` packets, those the caller holds included.
+///
+/// In slave and buffer DMA mode, the interrupt handler arms the channel for every service
+/// interval, as soon as the previous packet is in and while a slot is free.
+///
+/// In descriptor DMA mode, the core receives on its own from a descriptor list that the stream
+/// takes from the start of the ring (2 KB at high speed, 512 B at full speed, aligned to its
+/// size), followed by one discard slot for packets that find no free slot. The interrupt
+/// handler refills the list in batches of up to 8 packets and keeps two batches armed, so up to
+/// 16 slots are in flight: the ring should hold that many more.
+///
+/// Don't leak it with [`core::mem::forget`]: the core keeps receiving into the ring until
+/// dropping the reader halts the channel, also after the borrow of the ring ends.
+///
+/// `T` and `D` are the type parameters of the pipe it was made from: [`pipe::Bulk`] or
+/// [`pipe::Isochronous`], and [`pipe::In`].
+pub struct OtgPipeReader<'d, 'r, T, D, M = CriticalSectionRawMutex>(ReaderKind<'d, 'r, T, D, M>)
+where
+    T: pipe::IsBulkOrIsochronous,
+    D: pipe::IsIn,
+    M: SharedRawMutex;
+
+enum ReaderKind<'d, 'r, T, D, M>
+where
+    T: pipe::IsBulkOrIsochronous,
+    D: pipe::IsIn,
+    M: SharedRawMutex,
+{
+    Iso(IsoReader<'d, 'r, T, D, M>),
+    Request(UsbPipeRequestReader<'r, T, D, Channel<'d, T, D, M>>),
+}
+
+impl<T: pipe::IsBulkOrIsochronous, D: pipe::IsIn, M: SharedRawMutex> UsbPipeReader for OtgPipeReader<'_, '_, T, D, M> {
+    async fn next(&mut self) -> Result<&[u8], PipeError> {
+        match &mut self.0 {
+            ReaderKind::Iso(r) => r.next().await,
+            ReaderKind::Request(r) => r.next().await,
+        }
+    }
+
+    fn clear(&mut self, keep_last: bool) {
+        match &mut self.0 {
+            ReaderKind::Iso(r) => r.clear(keep_last),
+            ReaderKind::Request(r) => r.clear(keep_last),
+        }
+    }
+}
+
+/// The isochronous part of [`OtgPipeReader`].
+struct IsoReader<'d, 'r, T, D, M>
+where
+    T: pipe::IsBulkOrIsochronous,
+    D: pipe::IsIn,
+    M: SharedRawMutex,
+{
+    pipe: Channel<'d, T, D, M>,
+    base: *mut u8,
+    slot_size: u16,
+    slots: u16,
+    /// Descriptor DMA: the descriptor list, its length, and the discard buffer, at the start
+    /// of the ring.
+    desc: *mut u32,
+    n_desc: u16,
+    discard: *mut u8,
+    started: bool,
+    /// The caller has the packet in slot `read`.
+    held: bool,
+    /// The slot of the packet the caller has, or of the next one. Slots from `ring.tail` to
+    /// it are the caller's, until `clear`.
+    read: u16,
+    /// The slot of the packet `next` returned last, which `clear` keeps if asked to. It can
+    /// be before `read` once `next` has returned an error since.
+    last: Option<u16>,
+    _ring: PhantomData<&'r mut [u8]>,
+}
+
+// SAFETY: the ring is borrowed mutably for `'r`, and the channel is `Send`.
+unsafe impl<T: pipe::IsBulkOrIsochronous, D: pipe::IsIn, M: SharedRawMutex + Send> Send for IsoReader<'_, '_, T, D, M> {}
+
+impl<'d, 'r, T: pipe::IsBulkOrIsochronous, D: pipe::IsIn, M: SharedRawMutex> IsoReader<'d, 'r, T, D, M> {
+    fn new(pipe: Channel<'d, T, D, M>, ring: &'r mut [u8]) -> Result<Self, HostError> {
+        // Slot headers are written as words. In DMA mode, a slot is whole cache lines, so
+        // invalidating it doesn't touch its neighbors.
+        let align = if pipe.dma() { dcache::LINE } else { 4 };
+        let slot_size = (SLOT_HEADER + pipe.iso_transfer_size() as usize).next_multiple_of(align);
+
+        // Descriptor DMA: the descriptor list goes first, aligned to its size, then the buffer
+        // that descriptors receive into while no slot is free.
+        let (mut desc, mut n_desc, mut discard) = (core::ptr::null_mut(), 0, core::ptr::null_mut());
+        let mut ring = ring;
+        if pipe.dma_mode() == DMA_DESC {
+            n_desc = if pipe.high_speed() {
+                DESC_LIST_HS
+            } else {
+                FRAME_LIST_LEN as u16
+            };
+            let step = pipe.interval_frames as usize;
+            if step * desc_batch(pipe.interval_frames) as usize * DESC_STREAM_BATCHES as usize > n_desc as usize {
+                return Err(HostError::Other("isochronous interval too long for descriptor DMA"));
+            }
+            let list = n_desc as usize * 8;
+            let skip = ring.as_ptr().align_offset(list);
+            if ring.len() < skip + list + slot_size {
+                return Err(HostError::InsufficientMemory);
+            }
+            let (head, rest) = core::mem::take(&mut ring).split_at_mut(skip + list + slot_size);
+            desc = head[skip..].as_mut_ptr() as *mut u32;
+            discard = head[skip + list..].as_mut_ptr();
+            ring = rest;
+        }
+
+        let skip = ring.as_ptr().align_offset(align).min(ring.len());
+        let ring = &mut ring[skip..];
+        let slots = (ring.len() / slot_size).min(u16::MAX as usize);
+        if slots < 3 {
+            return Err(HostError::InsufficientMemory);
+        }
+        Ok(Self {
+            base: ring.as_mut_ptr(),
+            slot_size: slot_size as u16,
+            slots: slots as u16,
+            desc,
+            n_desc,
+            discard,
+            pipe,
+            started: false,
+            held: false,
+            read: 0,
+            last: None,
+            _ring: PhantomData,
+        })
+    }
+
+    fn state(&self) -> &ChannelState {
+        &self.pipe.state.channels[self.pipe.index]
+    }
+
+    async fn start(&mut self) -> Result<(), PipeError> {
+        let ch = &mut self.pipe;
+        if ch.is_removed() {
+            return Err(PipeError::Disconnected);
+        }
+        ch.halt_channel().await?;
+        let size = ch.iso_transfer_size();
+        let (transactions, dpid) = (ch.transactions, ch.iso_dpid());
+        ch.configure_channel(true, EndpointType::Isochronous, transactions as u16, size as u32, dpid);
+        let mode = ch.dma_mode();
+        let (base, slot_size, slots, interval) = (self.base, self.slot_size, self.slots, ch.interval_frames);
+        let r = ch.regs;
+        let index = ch.index;
+        if mode == DMA_DESC {
+            // The core services the channel in the frames of the frame list, and the
+            // microframes of HCTSIZ.SCHED_INFO.
+            let every = if ch.high_speed() {
+                (interval as usize).div_ceil(8)
+            } else {
+                interval as usize
+            };
+            // SAFETY: descriptor DMA mode has a frame list.
+            unsafe { frame_list_update(&ch.state, index, 0, every, true) };
+        }
+        let state = &ch.state.channels[index];
+        critical_section::with(|_| {
+            let ring = &state.ring;
+            // SAFETY: the ring is inactive, and the interrupt handler can't run.
+            unsafe {
+                *ring.base.get() = base;
+                *ring.slot_size.get() = slot_size;
+                *ring.slots.get() = slots;
+                *ring.transfer_size.get() = size;
+                *ring.transactions.get() = transactions;
+                *ring.dpid.get() = dpid;
+                *ring.interval.get() = interval;
+                *ring.next_frame.get() = NO_FRAME;
+                *ring.halting.get() = false;
+                *ring.gap.get() = false;
+                *ring.mode.get() = mode;
+                *ring.desc.get() = self.desc;
+                *ring.n_desc.get() = self.n_desc;
+                *ring.discard.get() = self.discard;
+                *ring.batch.get() = desc_batch(interval);
+                *ring.out.get() = false;
+            }
+            ring.head.store(0, Ordering::Relaxed);
+            ring.tail.store(0, Ordering::Relaxed);
+            ring.active.store(true, Ordering::Release);
+            // SAFETY: interrupts are disabled, so this runs as if in the handler.
+            unsafe {
+                if mode == DMA_DESC {
+                    ring_start_desc(r, index, ring);
+                } else {
+                    ring_arm(r, index, state);
+                    enable_sof(r);
+                }
+            }
+        });
+        self.started = true;
+        Ok(())
+    }
+}
+
+impl<T: pipe::IsBulkOrIsochronous, D: pipe::IsIn, M: SharedRawMutex> UsbPipeReader for IsoReader<'_, '_, T, D, M> {
+    async fn next(&mut self) -> Result<&[u8], PipeError> {
+        if !self.started {
+            self.start().await?;
+        }
+        let held = core::mem::take(&mut self.held);
+        let mut tail = self.read;
+        if held {
+            tail = (tail + 1) % self.slots;
+            self.read = tail;
+        }
+        // The interrupt handler leaves the slot before `ring.tail` empty: when the caller holds
+        // all the others, it has nothing to receive into.
+        if (tail + 1) % self.slots == self.state().ring.tail.load(Ordering::Relaxed) {
+            return Err(PipeError::BufferOverflow);
+        }
+        poll_fn(|cx| {
+            let state = self.state();
+            state.waker.register(cx.waker());
+            if self.pipe.is_removed() || state.result.load(Ordering::Acquire) & EV_DISCONNECT != 0 {
+                return Poll::Ready(Err(PipeError::Disconnected));
+            }
+            if state.ring.head.load(Ordering::Acquire) != tail {
+                return Poll::Ready(Ok(()));
+            }
+            if !state.ring.active.load(Ordering::Acquire) {
+                return Poll::Ready(Err(stopped_error(state)));
+            }
+            Poll::Pending
+        })
+        .await?;
+
+        // SAFETY: slot `tail` is filled, and the interrupt handler leaves it alone until `tail`
+        // moves past it.
+        unsafe {
+            let slot = self.base.add(tail as usize * self.slot_size as usize);
+            let header = (slot as *const u32).read();
+            if header & SLOT_GAP != 0 {
+                if header == SLOT_GAP {
+                    // Nothing came in: done with the slot.
+                    self.held = true;
+                } else {
+                    (slot as *mut u32).write(header & !SLOT_GAP);
+                }
+                return Err(PipeError::BadResponse);
+            }
+            self.held = true;
+            self.last = Some(tail);
+            let len = (header as usize).min(self.slot_size as usize - SLOT_HEADER);
+            Ok(core::slice::from_raw_parts(slot.add(SLOT_HEADER), len))
+        }
+    }
+
+    fn clear(&mut self, keep_last: bool) {
+        // Free the slots up to `read`, and the one the caller has, but with `keep_last` none
+        // from the packet `next` returned last on.
+        if self.held {
+            self.held = false;
+            self.read = (self.read + 1) % self.slots;
+        }
+        let tail = match self.last {
+            Some(last) if keep_last => last,
+            _ => {
+                self.last = None;
+                self.read
+            }
+        };
+        self.state().ring.tail.store(tail, Ordering::Release);
+    }
+}
+
+impl<T: pipe::IsBulkOrIsochronous, D: pipe::IsIn, M: SharedRawMutex> Drop for IsoReader<'_, '_, T, D, M> {
+    fn drop(&mut self) {
+        let r = self.pipe.regs;
+        let index = self.pipe.index;
+        let state = self.state();
+        critical_section::with(|_| {
+            state.ring.active.store(false, Ordering::Release);
+            // SAFETY: the interrupt handler can't run; with no buffer it discards what it receives.
+            unsafe {
+                *state.rx_buffer.get() = core::ptr::null_mut();
+                *state.rx_capacity.get() = 0;
+                *state.rx_count.get() = 0;
+            }
+            if r.hcchar(index).read().chena() {
+                r.hcchar(index).modify(|w| {
+                    w.set_chena(true);
+                    w.set_chdis(true);
+                });
+            }
+        });
+        // The DMA writes to the ring until the channel has halted, which takes at most the rest
+        // of the (micro)frame. The ring's borrow ends with this.
+        if self.pipe.dma() {
+            let start = embassy_time::Instant::now();
+            while r.hcchar(index).read().chena() && start.elapsed() < embassy_time::Duration::from_millis(2) {}
+        }
+        if self.started && self.pipe.dma_mode() == DMA_DESC {
+            // SAFETY: descriptor DMA mode has a frame list.
+            unsafe { frame_list_update(&self.pipe.state, index, 0, 1, false) };
+        }
+        // Dropping the channel masks its interrupts and frees it.
+    }
+}
+
+/// Bulk or isochronous OUT stream of the OTG host, see [`UsbPipe::into_writer`].
+///
+/// In descriptor DMA mode, the core sends on its own from a descriptor list that the stream
+/// takes from the start of the ring (2 KB at high speed, 512 B at full speed, aligned to its
+/// size), followed by a small buffer for empty packets, then the slots. Each slot takes the
+/// bytes of one service interval plus 4, rounded up to a multiple of 32; the ring needs at
+/// least 3. Sending starts once the queue is full, or on [`flush`](UsbPipeWriter::flush); the
+/// interrupt handler arms the queued packets in batches of up to 8 service intervals and keeps
+/// two batches armed, so up to 16 slots are in flight. It arms a batch as soon as the previous
+/// one is sent, before the caller can queue into the slots that freed up: the ring should hold
+/// another batch or more, 24 slots or more, or some service intervals get an empty packet, as
+/// do those for which nothing is queued.
+///
+/// On a bulk pipe, and in slave and buffer DMA mode, each [`write`](UsbPipeWriter::write) is one
+/// [`request_out`](UsbPipe::request_out), as with [`UsbPipeRequestWriter`](embassy_usb_driver::host::UsbPipeRequestWriter),
+/// and [`write_with`](UsbPipeWriter::write_with) fills the packet at the start of the ring first.
+///
+/// Don't leak it with [`core::mem::forget`]: in descriptor DMA mode, the core keeps sending
+/// from the ring until dropping the writer halts the channel, also after the borrow of the
+/// ring ends.
+///
+/// `T` and `D` are the type parameters of the pipe it was made from: [`pipe::Bulk`] or
+/// [`pipe::Isochronous`], and [`pipe::Out`].
+pub struct OtgPipeWriter<'d, 'r, T, D, M = CriticalSectionRawMutex>
+where
+    T: pipe::IsBulkOrIsochronous,
+    D: pipe::IsOut,
+    M: SharedRawMutex,
+{
+    pipe: Channel<'d, T, D, M>,
+    /// Descriptor DMA: the slots, and the descriptor list and empty-packet buffer before them.
+    /// Null in the other modes.
+    base: *mut u8,
+    slot_size: u16,
+    slots: u16,
+    desc: *mut u32,
+    n_desc: u16,
+    discard: *mut u8,
+    /// Bulk pipes, and slave and buffer DMA mode: the ring, where `write_with` fills a packet.
+    /// Empty otherwise.
+    scratch: &'r mut [u8],
+    started: bool,
+    _ring: PhantomData<&'r mut [u8]>,
+}
+
+// SAFETY: the ring is borrowed mutably for `'r`, and the channel is `Send`.
+unsafe impl<T: pipe::IsBulkOrIsochronous, D: pipe::IsOut, M: SharedRawMutex + Send> Send
+    for OtgPipeWriter<'_, '_, T, D, M>
+{
+}
+
+impl<'d, 'r, T: pipe::IsBulkOrIsochronous, D: pipe::IsOut, M: SharedRawMutex> OtgPipeWriter<'d, 'r, T, D, M> {
+    fn new(pipe: Channel<'d, T, D, M>, ring: &'r mut [u8]) -> Result<Self, HostError> {
+        let mut stream = Self {
+            pipe,
+            base: core::ptr::null_mut(),
+            slot_size: 0,
+            slots: 0,
+            desc: core::ptr::null_mut(),
+            n_desc: 0,
+            discard: core::ptr::null_mut(),
+            scratch: &mut [],
+            started: false,
+            _ring: PhantomData,
+        };
+        if T::ep_type() != EndpointType::Isochronous || stream.pipe.dma_mode() != DMA_DESC {
+            stream.scratch = ring;
+            return Ok(stream);
+        }
+        let pipe = &stream.pipe;
+        let slot_size = (SLOT_HEADER + pipe.iso_transfer_size() as usize).next_multiple_of(dcache::LINE);
+        let n_desc = if pipe.high_speed() {
+            DESC_LIST_HS
+        } else {
+            FRAME_LIST_LEN as u16
+        };
+        let step = pipe.interval_frames as usize;
+        if step * desc_batch(pipe.interval_frames) as usize * DESC_STREAM_BATCHES as usize > n_desc as usize {
+            return Err(HostError::Other("isochronous interval too long for descriptor DMA"));
+        }
+        // The descriptor list, aligned to its size, a cache line for empty packets, then the
+        // slots.
+        let list = n_desc as usize * 8;
+        let skip = ring.as_ptr().align_offset(list);
+        let head = skip + list + dcache::LINE;
+        if ring.len() < head {
+            return Err(HostError::InsufficientMemory);
+        }
+        let slots = ((ring.len() - head) / slot_size).min(u16::MAX as usize);
+        if slots < 3 {
+            return Err(HostError::InsufficientMemory);
+        }
+        stream.desc = ring[skip..].as_mut_ptr() as *mut u32;
+        stream.discard = ring[skip + list..].as_mut_ptr();
+        stream.base = ring[head..].as_mut_ptr();
+        stream.slot_size = slot_size as u16;
+        stream.slots = slots as u16;
+        stream.n_desc = n_desc;
+        // The ring is inactive: the stream fills it from slot 0 on until it starts.
+        let ring = &stream.state().ring;
+        ring.head.store(0, Ordering::Relaxed);
+        ring.tail.store(0, Ordering::Relaxed);
+        Ok(stream)
+    }
+
+    fn state(&self) -> &ChannelState {
+        &self.pipe.state.channels[self.pipe.index]
+    }
+
+    async fn start(&mut self) -> Result<(), PipeError> {
+        let ch = &mut self.pipe;
+        if ch.is_removed() {
+            return Err(PipeError::Disconnected);
+        }
+        ch.halt_channel().await?;
+        let size = ch.iso_transfer_size();
+        let dpid = ch.iso_dpid();
+        ch.configure_channel(false, EndpointType::Isochronous, 1, size as u32, dpid);
+        let (interval, r, index) = (ch.interval_frames, ch.regs, ch.index);
+        let every = if ch.high_speed() {
+            (interval as usize).div_ceil(8)
+        } else {
+            interval as usize
+        };
+        // SAFETY: descriptor DMA mode has a frame list.
+        unsafe { frame_list_update(&ch.state, index, 0, every, true) };
+        let (base, slot_size, slots, desc, n_desc, discard) = (
+            self.base,
+            self.slot_size,
+            self.slots,
+            self.desc,
+            self.n_desc,
+            self.discard,
+        );
+        let state = &self.pipe.state.channels[index];
+        critical_section::with(|_| {
+            let ring = &state.ring;
+            // SAFETY: the ring is inactive, and the interrupt handler can't run. The stream
+            // filled slots `0..head` before starting.
+            unsafe {
+                *ring.base.get() = base;
+                *ring.slot_size.get() = slot_size;
+                *ring.slots.get() = slots;
+                *ring.transfer_size.get() = size;
+                *ring.transactions.get() = 1;
+                *ring.dpid.get() = dpid;
+                *ring.interval.get() = interval;
+                *ring.next_frame.get() = NO_FRAME;
+                *ring.halting.get() = false;
+                *ring.gap.get() = false;
+                *ring.mode.get() = DMA_DESC;
+                *ring.desc.get() = desc;
+                *ring.n_desc.get() = n_desc;
+                *ring.discard.get() = discard;
+                *ring.batch.get() = desc_batch(interval);
+                *ring.out.get() = true;
+            }
+            ring.active.store(true, Ordering::Release);
+            // SAFETY: interrupts are disabled, so this runs as if in the handler.
+            unsafe { ring_start_desc(r, index, ring) };
+        });
+        self.started = true;
+        Ok(())
+    }
+}
+
+impl<T: pipe::IsBulkOrIsochronous, D: pipe::IsOut, M: SharedRawMutex> UsbPipeWriter for OtgPipeWriter<'_, '_, T, D, M> {
+    async fn write(&mut self, packet: &[u8]) -> Result<(), PipeError> {
+        if self.base.is_null() {
+            return self.pipe.request_out(packet, false).await;
+        }
+        self.write_with(packet.len(), |buf| {
+            buf.copy_from_slice(packet);
+            packet.len()
+        })
+        .await
+    }
+
+    async fn write_with(&mut self, max_len: usize, fill: impl FnOnce(&mut [u8]) -> usize) -> Result<(), PipeError> {
+        if self.base.is_null() {
+            let Some(buf) = self.scratch.get_mut(..max_len) else {
+                return Err(PipeError::BufferOverflow);
+            };
+            let len = fill(buf).min(max_len);
+            return self.pipe.request_out(&self.scratch[..len], false).await;
+        }
+        if max_len > self.slot_size as usize - SLOT_HEADER || max_len > self.pipe.iso_transfer_size() as usize {
+            return Err(PipeError::BufferOverflow);
+        }
+        let slots = self.slots;
+        let full = |s: &Self| {
+            let ring = &s.state().ring;
+            (ring.head.load(Ordering::Relaxed) + 1) % slots == ring.tail.load(Ordering::Acquire)
+        };
+        if !self.started && full(self) {
+            self.start().await?;
+        }
+        poll_fn(|cx| {
+            let state = self.state();
+            state.waker.register(cx.waker());
+            if self.pipe.is_removed() || state.result.load(Ordering::Acquire) & EV_DISCONNECT != 0 {
+                return Poll::Ready(Err(PipeError::Disconnected));
+            }
+            if self.started && !state.ring.active.load(Ordering::Acquire) {
+                return Poll::Ready(Err(stopped_error(state)));
+            }
+            if full(self) {
+                return Poll::Pending;
+            }
+            Poll::Ready(Ok(()))
+        })
+        .await?;
+        let ring = &self.state().ring;
+        let head = ring.head.load(Ordering::Relaxed);
+        // SAFETY: slot `head` is free: the interrupt handler doesn't touch it until `head` moves
+        // past it, and `max_len` fits.
+        unsafe {
+            let slot = self.base.add(head as usize * self.slot_size as usize);
+            let len = fill(core::slice::from_raw_parts_mut(slot.add(SLOT_HEADER), max_len)).min(max_len);
+            (slot as *mut u32).write(len as u32);
+            dcache::clean(slot, SLOT_HEADER + len);
+        }
+        ring.head.store((head + 1) % slots, Ordering::Release);
+        Ok(())
+    }
+
+    async fn flush(&mut self) -> Result<(), PipeError> {
+        if self.base.is_null() {
+            // Each write is done once it returns.
+            return Ok(());
+        }
+        let empty = |s: &Self| {
+            let ring = &s.state().ring;
+            ring.head.load(Ordering::Relaxed) == ring.tail.load(Ordering::Acquire)
+        };
+        if empty(self) {
+            return Ok(());
+        }
+        if !self.started {
+            self.start().await?;
+        }
+        poll_fn(|cx| {
+            let state = self.state();
+            state.waker.register(cx.waker());
+            if self.pipe.is_removed() || state.result.load(Ordering::Acquire) & EV_DISCONNECT != 0 {
+                return Poll::Ready(Err(PipeError::Disconnected));
+            }
+            if empty(self) {
+                return Poll::Ready(Ok(()));
+            }
+            if !state.ring.active.load(Ordering::Acquire) {
+                return Poll::Ready(Err(stopped_error(state)));
+            }
+            Poll::Pending
+        })
+        .await
+    }
+}
+
+impl<T: pipe::IsBulkOrIsochronous, D: pipe::IsOut, M: SharedRawMutex> Drop for OtgPipeWriter<'_, '_, T, D, M> {
+    fn drop(&mut self) {
+        if !self.started {
+            return;
+        }
+        let r = self.pipe.regs;
+        let index = self.pipe.index;
+        let state = self.state();
+        critical_section::with(|_| {
+            state.ring.active.store(false, Ordering::Release);
+            if r.hcchar(index).read().chena() {
+                r.hcchar(index).modify(|w| {
+                    w.set_chena(true);
+                    w.set_chdis(true);
+                });
+            }
+        });
+        // The DMA reads the ring until the channel has halted, which takes at most the rest of
+        // the (micro)frame. The ring's borrow ends with this.
+        let start = embassy_time::Instant::now();
+        while r.hcchar(index).read().chena() && start.elapsed() < embassy_time::Duration::from_millis(2) {}
+        // SAFETY: descriptor DMA mode has a frame list.
+        unsafe { frame_list_update(&self.pipe.state, index, 0, 1, false) };
+        // Dropping the channel masks its interrupts and frees it.
+    }
+}
+
 const FRAME_MASK: u16 = 0x3fff;
+
+/// Data cache maintenance for memory the core's DMA reads or writes.
+///
+/// Cortex-M7 and Cortex-M55 cores can have a data cache, which the DMA doesn't see. The
+/// operations work on whole 32-byte lines, the line size of both, and do nothing while the
+/// cache is off (SCB CCR.DC, which reads 0 on cores without one) or on other architectures.
+mod dcache {
+    /// Cache line size, and the alignment of what the DMA writes to.
+    pub(super) const LINE: usize = 32;
+
+    #[cfg(target_arch = "arm")]
+    fn by_line(op: usize, ptr: *const u8, len: usize) {
+        const CCR: *const u32 = 0xE000_ED14usize as _;
+        // SAFETY: CCR is readable on every M-profile core, and the cache maintenance registers
+        // exist where CCR.DC can be set.
+        unsafe {
+            if len == 0 || CCR.read_volatile() & (1 << 16) == 0 {
+                return;
+            }
+            core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+            let end = ptr as usize + len;
+            let mut addr = ptr as usize & !(LINE - 1);
+            while addr < end {
+                (op as *mut u32).write_volatile(addr as u32);
+                addr += LINE;
+            }
+            core::arch::asm!("dsb sy", "isb", options(nostack, preserves_flags));
+        }
+    }
+
+    /// Writes the lines covering `ptr..ptr + len` back to memory, so the DMA reads what the CPU
+    /// wrote.
+    pub(super) fn clean(ptr: *const u8, len: usize) {
+        #[cfg(target_arch = "arm")]
+        by_line(0xE000_EF68, ptr, len); // DCCMVAC
+        #[cfg(not(target_arch = "arm"))]
+        let _ = (ptr, len);
+    }
+
+    /// Discards the lines covering `ptr..ptr + len`, so the CPU reads what the DMA wrote. Other
+    /// data in those lines is lost too.
+    pub(super) fn invalidate(ptr: *const u8, len: usize) {
+        #[cfg(target_arch = "arm")]
+        by_line(0xE000_EF5C, ptr, len); // DCIMVAC
+        #[cfg(not(target_arch = "arm"))]
+        let _ = (ptr, len);
+    }
+}
 
 /// Yield to the executor, allowing other tasks to run.
 async fn yield_now() {
