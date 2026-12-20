@@ -9,7 +9,7 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::waitqueue::AtomicWaker;
 use embassy_usb_driver::host::{
     AddressSet, DeviceEvent, HostError, PipeError, SplitInfo, SplitSpeed, TimeoutConfig, UsbHostAllocator,
-    UsbHostController, UsbPipe, pipe,
+    UsbHostController, UsbPipe, UsbPipeRequestReader, pipe,
 };
 use embassy_usb_driver::{EndpointInfo, EndpointType, Speed};
 use portable_atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering};
@@ -1845,6 +1845,23 @@ where
     fn reset_data_toggle(&mut self) {
         self.data_toggle = false;
         self.toggle_lost = false;
+    }
+
+    type Reader<'r>
+        = UsbPipeRequestReader<'r, T, D, Self>
+    where
+        Self: 'r,
+        T: pipe::IsBulkOrIsochronous,
+        D: pipe::IsIn;
+
+    fn into_reader<'r>(self, ring: &'r mut [u8]) -> Result<Self::Reader<'r>, HostError>
+    where
+        Self: 'r,
+        T: pipe::IsBulkOrIsochronous,
+        D: pipe::IsIn,
+    {
+        let max_len = self.max_packet_size as usize;
+        Ok(UsbPipeRequestReader::new(self, ring, max_len))
     }
 }
 
