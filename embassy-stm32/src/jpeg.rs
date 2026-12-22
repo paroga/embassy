@@ -288,7 +288,15 @@ impl<'d, T: Instance> Jpeg<'d, T, Async> {
         if dst.len() < header_len + 2 {
             return Err(Error::OutputTooSmall);
         }
-        let payload_room = dst.len() - header_len - 2;
+        // The codec output DMA needs a word-aligned destination, but the header
+        // length is arbitrary: write the payload at the next aligned address
+        // and move it down onto the header afterwards.
+        let pad = (dst.as_ptr() as usize + header_len).wrapping_neg() % 4;
+        let payload_at = header_len + pad;
+        if dst.len() < payload_at + 2 + 4 {
+            return Err(Error::OutputTooSmall);
+        }
+        let payload_room = (dst.len() - payload_at - 2) & !3;
 
         // Configure peripheral for encode.
         configure_encode::<T>(cfg);
@@ -317,8 +325,9 @@ impl<'d, T: Instance> Jpeg<'d, T, Async> {
 
         // Run the codec.
         debug!("jpeg encode: entering run_codec");
-        let dst_payload = &mut dst[header_len..header_len + payload_room];
+        let dst_payload = &mut dst[payload_at..payload_at + payload_room];
         let payload_bytes = run_codec::<T>(&mut self.indma, &mut self.outdma, src, dst_payload).await?;
+        dst.copy_within(payload_at..payload_at + payload_bytes, header_len);
         debug!("jpeg encode: run_codec done, {} bytes", payload_bytes);
 
         // Stop the codec and tear down DMA / IRQ enables.
