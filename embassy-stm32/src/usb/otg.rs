@@ -463,6 +463,17 @@ pub(super) fn fsel_from_freq(freq: crate::time::Hertz) -> crate::pac::usbphyc::v
     }
 }
 
+/// The frequency of an N6 OTG HS PHY's reference clock: `hse_div2_osc_ck` when
+/// `OTGPHYxCKREFSEL` selects it (`rcc::OtgPhyRef::HseDiv2Osc`), else the PHY's kernel clock.
+#[cfg(stm32n6)]
+fn phy_ref_freq(ckrefsel: bool, kernel: fn() -> crate::time::Hertz) -> crate::time::Hertz {
+    if ckrefsel {
+        unwrap!(unsafe { crate::rcc::get_freqs() }.hse_div2_osc.to_hertz())
+    } else {
+        kernel()
+    }
+}
+
 /// Enable the OTG_HS PHY, with the disconnect and squelch thresholds ST recommends.
 ///
 /// The core's own clock is not touched here: `common_init` enables and resets the instance
@@ -810,7 +821,10 @@ foreach_interrupt!(
             }
 
             fn phy_init() {
-                let fsel = fsel_from_freq(<Self as crate::rcc::SealedRccPeripheral>::frequency());
+                let fsel = fsel_from_freq(phy_ref_freq(
+                    crate::pac::RCC.ccipr6().read().otgphy1ckrefsel(),
+                    <Self as crate::rcc::SealedRccPeripheral>::frequency,
+                ));
                 let rcc = crate::pac::RCC;
 
                 // The reset sequence of RM0486 Rev 4, §72.2.2. USBPHYC_CR is only
@@ -898,7 +912,10 @@ foreach_interrupt!(
 
             fn phy_init() {
                 // Same sequence as USB1_OTG_HS above, on PHY2.
-                let fsel = fsel_from_freq(<Self as crate::rcc::SealedRccPeripheral>::frequency());
+                let fsel = fsel_from_freq(phy_ref_freq(
+                    crate::pac::RCC.ccipr6().read().otgphy2ckrefsel(),
+                    <Self as crate::rcc::SealedRccPeripheral>::frequency,
+                ));
                 let rcc = crate::pac::RCC;
 
                 rcc.ahb5ensr().write(|w| {

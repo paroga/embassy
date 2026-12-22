@@ -1,8 +1,8 @@
 use stm32_metapac::pwr::vals::{Vddiovrsel, Vos};
-use stm32_metapac::rcc::vals::{Cpusw, Hsediv2sel, Hseext, Msifreqsel, Persel, Pllmodssdis, Syssw, Timpre};
+use stm32_metapac::rcc::vals::{Cpusw, Hseext, Msifreqsel, Persel, Pllmodssdis, Syssw, Timpre};
 pub use stm32_metapac::rcc::vals::{
-    Hpre as AhbPrescaler, Hsidiv as HsiPrescaler, Icint, Icsel, Plldivm, Pllpdiv, Pllsel, Ppre as ApbPrescaler,
-    Xspisel as XspiClkSrc,
+    Hpre as AhbPrescaler, Hsediv2sel, Hsidiv as HsiPrescaler, Icint, Icsel, Plldivm, Pllpdiv, Pllsel,
+    Ppre as ApbPrescaler, Xspisel as XspiClkSrc,
 };
 use stm32_metapac::syscfg::vals::Cs;
 
@@ -28,6 +28,23 @@ pub struct Hse {
     pub freq: Hertz,
     /// HSE oscillator mode.
     pub mode: HseMode,
+}
+
+/// Reference clock of an OTG HS PHY's PLL (`RCC_CCIPR6.OTGPHYxCKREFSEL`).
+#[derive(Clone, Copy, Eq, PartialEq, Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum OtgPhyRef {
+    /// `otgphyx_ker_ck`, the output of the `otgphyxsel` mux in [`Config::mux`] (reset value).
+    ///
+    /// This path runs through the RCC clock gate of the PHY. Each time the CPU enters or
+    /// leaves Sleep (`WFI`/`WFE`, as the executor does when idle), it disturbs the PHY PLL,
+    /// and the PHY drops packets: isochronous transfers get packet errors. Use
+    /// [`OtgPhyRef::HseDiv2Osc`] when the board has an HSE.
+    KernelClock,
+    /// `hse_div2_osc_ck`, straight from the HSE oscillator, before the RCC clock gate. Its
+    /// frequency is set by [`Config::hse_div2_osc`] and must be 19.2, 20 or 24 MHz. This is
+    /// what ST's HAL selects (`RCC_USBOTGHS1CLKSOURCE_HSE_DIRECT`).
+    HseDiv2Osc,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -174,6 +191,14 @@ pub struct Config {
     /// true = 1.8V, false = 3.3V (default)
     pub vddio3_1v8: bool,
 
+    /// `hse_div2_osc_ck`: the HSE oscillator output, or half of it (`RCC_HSECFGR.HSEDIV2SEL`).
+    /// It feeds [`OtgPhyRef::HseDiv2Osc`] and the `HseDiv2Osc` source of the OTG PHY muxes.
+    pub hse_div2_osc: Hsediv2sel,
+    /// Reference clock of the USB1 OTG HS PHY.
+    pub otgphy1_ref: OtgPhyRef,
+    /// Reference clock of the USB2 OTG HS PHY.
+    pub otgphy2_ref: OtgPhyRef,
+
     /// Per-peripheral kernel clock selection muxes
     pub mux: super::mux::ClockMux,
 }
@@ -230,6 +255,10 @@ impl Config {
 
             vddio2_1v8: false, // Default to 3.3V
             vddio3_1v8: false, // Default to 3.3V
+
+            hse_div2_osc: Hsediv2sel::Div1,
+            otgphy1_ref: OtgPhyRef::KernelClock,
+            otgphy2_ref: OtgPhyRef::KernelClock,
 
             mux: super::mux::ClockMux::default(),
         }
@@ -918,6 +947,7 @@ fn init_osc(config: Config) -> OscOutput {
                 });
             }
         }
+        RCC.hsecfgr().modify(|w| w.set_hsediv2sel(config.hse_div2_osc));
         RCC.csr().write(|w| w.set_hseons(true));
 
         // wait until the hse is ready
@@ -1415,6 +1445,18 @@ pub(crate) unsafe fn init(config: Config) {
     // TODO: sysb, sysc, sysd must have the same clock source
 
     config.mux.init();
+
+    // The PHY clocks are off here (`usb::otg` enables them), as RM0486 asks for a change of the
+    // reference clock.
+    for r in [config.otgphy1_ref, config.otgphy2_ref] {
+        if r == OtgPhyRef::HseDiv2Osc && osc.hse_div2_osc.is_none() {
+            panic!("OtgPhyRef::HseDiv2Osc needs the HSE: set config.rcc.hse");
+        }
+    }
+    RCC.ccipr6().modify(|w| {
+        w.set_otgphy1ckrefsel(config.otgphy1_ref == OtgPhyRef::HseDiv2Osc);
+        w.set_otgphy2ckrefsel(config.otgphy2_ref == OtgPhyRef::HseDiv2Osc);
+    });
 
     set_clocks!(
         sys: Some(clocks.sysclk),

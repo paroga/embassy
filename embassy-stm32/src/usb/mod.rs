@@ -11,7 +11,12 @@ use crate::rcc;
 /// clock, power initialization stuff that's common for USB and OTG.
 fn common_init<T: Instance>() {
     // Check the USB clock is enabled and running at exactly 48 MHz.
-    // frequency() will panic if not enabled
+    // frequency() will panic if not enabled.
+    //
+    // On the N6 the OTG core always runs off its integrated High-Speed PHY, whose reference
+    // clock may bypass the kernel clock mux (`rcc::OtgPhyRef`): `T::phy_init()` checks it,
+    // and panics naming the offending frequency (RM0486 Rev 4, USBPHYC_CR.FSEL, p. 3929).
+    #[cfg(not(stm32n6))]
     let freq = T::frequency();
 
     // On the H7RS, the USBPHYC embeds a PLL accepting one of the input frequencies listed below and providing 48MHz to OTG_FS and 60MHz to OTG_HS internally
@@ -22,24 +27,20 @@ fn common_init<T: Instance>() {
     let otghs_phy = true;
     #[cfg(not(any(
         stm32h7rs,
+        stm32n6,
         all(stm32h5ef, peri_usb_otg_hs),
         all(stm32u5, peri_usb_otg_hs),
         all(stm32wba, peri_usb_otg_hs)
     )))]
     let otghs_phy = false;
 
+    #[cfg(not(stm32n6))]
     if otghs_phy && ![16_000_000, 19_200_000, 20_000_000, 24_000_000, 26_000_000, 32_000_000].contains(&freq.0) {
         panic!(
             "USB clock should be one of 16, 19.2, 20, 24, 26, 32Mhz but is {} Hz. Please double-check your RCC settings.",
             freq.0
         )
     }
-
-    // On the N6 the OTG core always runs off its integrated High-Speed PHY, whose reference
-    // clock must be 19.2, 20 or 24 MHz (RM0486 Rev 4, USBPHYC_CR.FSEL, p. 3929). Panics
-    // naming the offending frequency; the same mapping programs FSEL in `T::phy_init()`.
-    #[cfg(stm32n6)]
-    let _ = fsel_from_freq(freq);
 
     // Check frequency is within the 0.25% tolerance allowed by the spec.
     // Clock might not be exact 48Mhz due to rounding errors in PLL calculation, or if the user
