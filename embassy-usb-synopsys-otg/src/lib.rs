@@ -2664,6 +2664,13 @@ where
 
         let max_packet_size = usize::from(self.max_packet_size());
 
+        // `max_transfer_len` reads a core register. Before the bus is enabled the core may not be
+        // clocked, and on some chips (STM32N6) reading it then stalls the bus. The endpoint is
+        // only enabled once the bus is.
+        if !self.state.in_enabled.load(Ordering::Acquire) {
+            return Err(EndpointDisabledError);
+        }
+
         // The core sends each packet as soon as it is in the FIFO, so the next packets are written
         // while earlier ones go out.
         for transfer in buf.chunks(self.max_transfer_len()) {

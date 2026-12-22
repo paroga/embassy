@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fix: `Hcfg::frlistlen`/`set_frlistlen` used a 1-bit mask (and the getter shifted the wrong way), so only frame lists of 8 or 32 entries could be set; `Hctsiz::set_schedinfo` wrote bits 15:8 (the descriptor count) instead of bits 7:0.
 - Fix: host full-speed frames lasted one PHY clock more than 1 ms (HFIR.FRIVL counts the clocks of a frame minus one). Adaptive audio devices, which take their sample clock from the frames, slipped samples and played clicks.
 
+- Fix: writing to an IN endpoint before the bus was enabled read GHWCFG3 of a core that may not be clocked yet, which stalls the bus on the STM32N6. It now fails with `EndpointDisabledError` first.
+
 ## 0.5.0 - 2026-12-07
 
 `embassy-usb-driver` 0.3 support, and many device and host fixes.
