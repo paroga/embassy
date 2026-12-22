@@ -29,6 +29,7 @@ JPEG:
 - breaking: stm32/jpeg: `decode`/`decode_blocking` write MCU-ordered output and return an `ImageInfo` (size, color space, subsampling, MCU layout); `DecodeInfo` and `PlanarSink` are removed. `mcu_to_planar` and `planar_to_mcu` convert between MCU order and Y/Cb/Cr planes; `encode_planar` encodes planes directly. `Error` has a new `InvalidData` variant.
 - feat: stm32/jpeg: DMA encode and decode of images of any size: the output is one linked-list transfer, the encode input goes in MCU-aligned transfers of up to 64 KB, and the decode input is fed from the interrupt handler.
 - feat: stm32/jpeg: D-cache maintenance for the DMA buffers.
+- fix: stm32/jpeg: the interrupt handler feeds the decode input a FIFO at a time, instead of for as long as the codec keeps up, which could hold off other interrupts for most of a decode.
 - fix: stm32/jpeg: decode streams whose header is not 4-byte aligned in memory, streams without DHT (the default tables are inserted, as for MJPEG), and images whose size is not a multiple of the MCU size.
 - fix: stm32/jpeg: the codec no longer hangs on APPn/COM segments or 0xFF fill bytes before SOS: the header is staged without them.
 - fix: stm32/jpeg: encode no longer fails with `OutputTooSmall` when the JFIF header length is not a multiple of 4.

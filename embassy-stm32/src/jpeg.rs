@@ -58,8 +58,11 @@ const HUFFENC_AC_BANK_STRIDE: usize = 0x160;
 const HUFFENC_DC0_OFFSET: usize = 0x7C0;
 const HUFFENC_DC_BANK_STRIDE: usize = 0x20;
 
+/// Words in each codec FIFO.
+const FIFO_WORDS: usize = 8;
+
 /// Words per DMA burst: a whole FIFO. See [`dma_options`].
-const BURST_WORDS: usize = 8;
+const BURST_WORDS: usize = FIFO_WORDS;
 
 /// Words per output linked-list item: the largest multiple of an 8×8 block
 /// (64 bytes) that fits the 16-bit block size. The codec stalls if a decode
@@ -616,7 +619,12 @@ fn feed_isr<T: Instance>() {
     let regs = T::regs();
     let mut ptr = FEED_PTR.load(Ordering::Relaxed);
     let mut len = FEED_LEN.load(Ordering::Acquire);
-    while len > 0 && regs.jpeg_sr().read().ifnff() {
+    // At most a FIFO's worth: the codec drains the FIFO about as fast as the
+    // CPU fills it, so "until full" could take the whole decode and hold off
+    // other interrupts. The threshold interrupt comes back for the rest.
+    let mut room = FIFO_WORDS;
+    while len > 0 && room > 0 && regs.jpeg_sr().read().ifnff() {
+        room -= 1;
         // SAFETY: `feed_input` keeps the words alive while `len` is nonzero
         // and IFTIE is set; cancelling it stops the codec, which clears IFTIE.
         regs.jpeg_dir().write(|w| w.set_datain(unsafe { ptr.read() }));
