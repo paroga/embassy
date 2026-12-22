@@ -23,9 +23,9 @@
 //!
 //! [`Jpeg::new`] reads the output FIFO with DMA, writes the encode input with
 //! DMA and the decode input from the JPEG interrupt, and awaits the codec's
-//! end-of-conversion interrupt. Images larger than one DMA block work. The
-//! driver does no cache maintenance: clean the input and invalidate the output
-//! yourself when the D-cache is on.
+//! end-of-conversion interrupt. Images larger than one DMA block work. When the
+//! D-cache is on, the driver cleans and invalidates the buffers it hands to the
+//! DMA.
 //!
 //! For setups where DMA channels are scarce, [`Jpeg::new_blocking`] constructs
 //! the driver without DMA channels (and without the JPEG interrupt). Pair it
@@ -367,6 +367,8 @@ impl<'d, T: Instance> Jpeg<'d, T, Async> {
         let _stop = StopOnDrop::<T>::new();
 
         let src_words = words(src);
+        dcache::clean(src.as_ptr(), src.len());
+        dcache::clean_invalidate(payload.as_ptr() as *const u8, payload.len() * 4);
         T::regs().jpeg_confr0().write(|w| w.set_start(true));
 
         let mcu_words = cfg.image().mcu_len() / 4;
@@ -412,6 +414,7 @@ impl<'d, T: Instance> Jpeg<'d, T, Async> {
         let stage = stage_header(src, &header)?;
         let body = words(&src[stage.src_at..]);
         let tail: heapless::Vec<u32, 2> = tail_words(&src[stage.src_at + body.len() * 4..]).collect();
+        dcache::clean_invalidate(out.as_ptr() as *const u8, out.len() * 4);
 
         start_decode::<T>(&info, true);
         let _stop = StopOnDrop::<T>::new();
@@ -669,10 +672,14 @@ async fn write_input<T: Instance>(dma: &mut ChannelAndRequest<'_>, src: &[u32], 
 ///
 /// One linked-list transfer covers all of `dst`: the codec doesn't raise its
 /// request again for a transfer started after the previous one ended.
+///
+/// `dst` must be cleaned from the D-cache before; it is invalidated here.
 async fn read_output<T: Instance>(dma: &mut ChannelAndRequest<'_>, dst: &mut [u32]) -> Result<usize, Error> {
     let start = dst.as_ptr() as usize;
     let mut chain = Chain::new();
     chain.read::<T>(dma.request, dst)?;
+    // The DMA fetches the items from memory.
+    dcache::clean(&chain as *const Chain as *const u8, core::mem::size_of::<Chain>());
     let dar = dma.channel.destination_register();
     let mut xfer = unsafe { dma.channel.linked_list(&chain.0, dma_options()) };
     T::regs().jpeg_cr().modify(|w| w.set_odmaen(true));
@@ -681,6 +688,7 @@ async fn read_output<T: Instance>(dma: &mut ChannelAndRequest<'_>, dst: &mut [u3
     match r {
         Either::First(()) => {
             drop(xfer);
+            dcache::invalidate(start as *const u8, dst.len() * 4);
             // `dst` is full: fine if the codec ends without more output.
             let sr = wait_eoc_or_output::<T>(true).await;
             if sr.ofnef() {
@@ -698,6 +706,8 @@ async fn read_output<T: Instance>(dma: &mut ChannelAndRequest<'_>, dst: &mut [u3
             while xfer.is_running() {}
             let done = (unsafe { dar.read_volatile() } as usize - start) / 4;
             drop(xfer);
+            // Before the CPU writes the rest.
+            dcache::invalidate(start as *const u8, done * 4);
             drain_output::<T>(dst, done)
         }
     }
@@ -962,6 +972,36 @@ fn tail_words(tail: &[u8]) -> impl Iterator<Item = u32> + '_ {
         }
         packer.flush()
     })
+}
+
+mod dcache {
+    use cortex_m::peripheral::SCB;
+
+    fn scb() -> Option<SCB> {
+        // SAFETY: only the cache maintenance operations are used, which are
+        // writes to write-only registers.
+        SCB::dcache_enabled().then(|| unsafe { cortex_m::Peripherals::steal() }.SCB)
+    }
+
+    pub(super) fn clean(addr: *const u8, len: usize) {
+        if let Some(mut scb) = scb().filter(|_| len != 0) {
+            scb.clean_dcache_by_address(addr as usize, len);
+        }
+    }
+
+    pub(super) fn clean_invalidate(addr: *const u8, len: usize) {
+        if let Some(mut scb) = scb().filter(|_| len != 0) {
+            scb.clean_invalidate_dcache_by_address(addr as usize, len);
+        }
+    }
+
+    pub(super) fn invalidate(addr: *const u8, len: usize) {
+        if let Some(mut scb) = scb().filter(|_| len != 0) {
+            // SAFETY: the range was cleaned before the DMA wrote it. Lines it
+            // shares with other data are lost if the CPU wrote those meanwhile.
+            unsafe { scb.invalidate_dcache_by_address(addr as usize, len) };
+        }
+    }
 }
 
 // ===== Header parsing =====
