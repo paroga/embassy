@@ -97,7 +97,7 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
         // Disable the events that fired; the task re-enables them while it waits.
         // The flags stay set until the task clears or handles them.
         if cr.iftie() {
-            feed_isr::<T>();
+            feed_isr::<T>(sr);
         }
         if sr.hpdf() && cr.hpdie() {
             regs.jpeg_cr().modify(|w| w.set_hpdie(false));
@@ -319,6 +319,11 @@ pub struct Jpeg<'d, T: Instance, M: Mode> {
 
 impl<'d, T: Instance> Jpeg<'d, T, Async> {
     /// Create a new JPEG driver with DMA-driven async encode/decode.
+    ///
+    /// On the N6, use HPDMA1 channels 12-15 when they are free: their 64-byte
+    /// FIFO allows the 32-byte bursts the driver asks for. Channels 0-11 have a
+    /// 16-byte FIFO, which splits them into 8-byte bursts: a 1280x720 encode then
+    /// takes about 16 ms instead of 7.5 ms.
     pub fn new<DIn: DmaIn<T>, DOut: DmaOut<T>>(
         peri: Peri<'d, T>,
         indma: Peri<'d, DIn>,
@@ -617,7 +622,7 @@ impl Packer {
 }
 
 /// Write `words` to the input FIFO from the interrupt handler, which fills
-/// the FIFO whenever it is at least half empty.
+/// the FIFO whenever it is empty (IFTF).
 async fn feed_input<T: Instance>(words: &[u32]) {
     if words.is_empty() {
         return;
@@ -637,21 +642,22 @@ async fn feed_input<T: Instance>(words: &[u32]) {
 }
 
 /// The interrupt side of [`feed_input`].
-fn feed_isr<T: Instance>() {
+fn feed_isr<T: Instance>(sr: pac::jpeg::regs::JpegSr) {
     let regs = T::regs();
     let mut ptr = FEED_PTR.load(Ordering::Relaxed);
     let mut len = FEED_LEN.load(Ordering::Acquire);
-    // At most a FIFO's worth: the codec drains the FIFO about as fast as the
-    // CPU fills it, so "until full" could take the whole decode and hold off
-    // other interrupts. The threshold interrupt comes back for the rest.
-    let mut room = FIFO_WORDS;
-    while len > 0 && room > 0 && regs.jpeg_sr().read().ifnff() {
-        room -= 1;
-        // SAFETY: `feed_input` keeps the words alive while `len` is nonzero
-        // and IFTIE is set; cancelling it stops the codec, which clears IFTIE.
-        regs.jpeg_dir().write(|w| w.set_datain(unsafe { ptr.read() }));
-        ptr = ptr.wrapping_add(1);
-        len -= 1;
+    // IFTF means that a whole FIFO (8 words) is free: write that much without
+    // reading the status for each word, which costs a bus round trip. `sr` is
+    // the status the interrupt handler read.
+    if len > 0 && sr.iftf() {
+        let n = len.min(FIFO_WORDS);
+        for _ in 0..n {
+            // SAFETY: `feed_input` keeps the words alive while `len` is nonzero
+            // and IFTIE is set; cancelling it stops the codec, which clears IFTIE.
+            regs.jpeg_dir().write(|w| w.set_datain(unsafe { ptr.read() }));
+            ptr = ptr.wrapping_add(1);
+        }
+        len -= n;
     }
     FEED_PTR.store(ptr, Ordering::Relaxed);
     FEED_LEN.store(len, Ordering::Release);
