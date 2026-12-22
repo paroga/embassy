@@ -219,6 +219,28 @@ impl ImageInfo {
             ColorSpace::YCbCr => ((self.width as usize).div_ceil(h), (self.height as usize).div_ceil(v)),
         }
     }
+
+    /// Offset of the luma sample of pixel `(x, y)` in MCU-ordered data, to
+    /// draw on a decoded image before encoding it again. `x` and `y` must be
+    /// below the size in whole MCUs.
+    pub const fn luma_offset(&self, x: usize, y: usize) -> usize {
+        let (h, _) = self.luma_blocks();
+        let (mw, mh) = (self.mcu_width(), self.mcu_height());
+        let mcu = (y / mh) * self.mcus_x() + x / mw;
+        let block = (y % mh) / 8 * h + (x % mw) / 8;
+        mcu * self.mcu_len() + block * 64 + (y % 8) * 8 + x % 8
+    }
+
+    /// Offset of the Cb sample covering pixel `(x, y)` in MCU-ordered data; the
+    /// Cr sample follows 64 bytes later. Like [`luma_offset`](Self::luma_offset),
+    /// for YCbCr only.
+    pub const fn chroma_offset(&self, x: usize, y: usize) -> usize {
+        let (h, v) = self.luma_blocks();
+        let (mw, mh) = (self.mcu_width(), self.mcu_height());
+        let mcu = (y / mh) * self.mcus_x() + x / mw;
+        let (cx, cy) = ((x % mw) / h, (y % mh) / v);
+        mcu * self.mcu_len() + h * v * 64 + cy * 8 + cx
+    }
 }
 
 /// Encode parameters.
