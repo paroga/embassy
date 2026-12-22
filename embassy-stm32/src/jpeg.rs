@@ -1,39 +1,45 @@
 //! JPEG hardware codec.
 //!
-//! Async encoder + decoder for the STM32 hardware JPEG peripheral (jpeg_v1).
+//! Encoder and decoder for the STM32 hardware JPEG peripheral (jpeg_v1).
+//!
+//! Both directions work on *MCU-ordered* pixel data, the layout the codec itself
+//! consumes and produces: the image is split into MCUs (minimum coded units) in
+//! raster order, and each MCU holds its 8×8 blocks back to back — the luma
+//! blocks in raster order, then one Cb block, then one Cr block. [`ImageInfo`]
+//! describes the geometry, and [`mcu_to_planar`] / [`planar_to_mcu`] convert to
+//! and from planar Y/Cb/Cr with the CPU.
 //!
 //! Encode emits the JFIF/baseline JPEG header in software (using the standard
 //! Annex K quantization and Huffman tables), then runs the codec for the
-//! entropy-coded segment. Decode uses hardware header parsing (`HDR=1`) so any
-//! standard baseline JPEG with a JFIF header is handled.
+//! entropy-coded segment. Decode parses the header in software and in hardware
+//! (`HDR=1`); a stream without Huffman tables, as many cameras send for Motion
+//! JPEG, gets the standard Annex K tables inserted.
 //!
-//! Supported color spaces: `Grayscale` and `YCbCr` (4:4:4 / 4:2:2 / 4:2:0).
-//! RGB and CMYK source are not yet supported. Decode of progressive or 12-bit
-//! JPEGs returns [`Error::Unsupported`].
+//! Supported: baseline 8-bit `Grayscale` and `YCbCr` (4:4:4 / 4:2:2 / 4:2:0) of
+//! any size. Sizes that aren't a multiple of the MCU size are padded to whole
+//! MCUs: the decoder outputs whole MCUs, and the encoder takes whole MCUs and
+//! writes the real size into the header. Progressive, 12-bit, RGB and CMYK
+//! return [`Error::Unsupported`].
 //!
-//! Encode runs end-to-end via DMA on both DMA channels passed to [`Jpeg::new`]:
-//! input is fed via `write_raw` while output is drained via `read_raw`,
-//! awaiting the codec's end-of-conversion (`EOC`) interrupt to release the
-//! task. After EOC the driver tail-drains any words still in the codec's
-//! output FIFO via CPU before returning. Decode is CPU-driven for now (the
-//! per-MCU plane scatter is naive — see the limitation below).
+//! [`Jpeg::new`] reads the output FIFO with DMA, writes the encode input with
+//! DMA and the decode input from the JPEG interrupt, and awaits the codec's
+//! end-of-conversion interrupt. Images larger than one DMA block work. The
+//! driver does no cache maintenance: clean the input and invalidate the output
+//! yourself when the D-cache is on.
 //!
 //! For setups where DMA channels are scarce, [`Jpeg::new_blocking`] constructs
 //! the driver without DMA channels (and without the JPEG interrupt). Pair it
 //! with [`Jpeg::encode_blocking`] / [`Jpeg::decode_blocking`], which busy-wait
-//! on the codec FIFO flags instead of `await`ing on `EOC`.
-//!
-//! v1 limitations:
-//! - The decode plane scatter is naive: bytes are written sequentially into
-//!   Y, then Cb, then Cr without per-MCU geometric remapping. Round-trip
-//!   dimensions and grayscale are correct; YCbCr planes are MCU-ordered.
+//! on the codec FIFO flags.
 
 use core::marker::PhantomData;
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
+use embassy_futures::select::{Either, select};
 use embassy_hal_internal::{Peri, PeripheralType};
 use embassy_sync::waitqueue::AtomicWaker;
 
-use crate::dma::{ChannelAndRequest, TransferOptions};
+use crate::dma::{ChannelAndRequest, ItemConfig, LinearItem, LinkedListItem, Table, TransferOptions};
 use crate::interrupt::typelevel::Interrupt;
 use crate::mode::{Async, Blocking, Mode};
 use crate::{interrupt, pac, peripherals, rcc};
@@ -52,7 +58,28 @@ const HUFFENC_AC_BANK_STRIDE: usize = 0x160;
 const HUFFENC_DC0_OFFSET: usize = 0x7C0;
 const HUFFENC_DC_BANK_STRIDE: usize = 0x20;
 
+/// Words per DMA burst: a whole FIFO. See [`dma_options`].
+const BURST_WORDS: usize = 8;
+
+/// Words per output linked-list item: the largest multiple of an 8×8 block
+/// (64 bytes) that fits the 16-bit block size. The codec stalls if a decode
+/// item ends inside a block.
+const CHUNK_WORDS: usize = 0xFFFF / 64 * 16;
+
+/// Words of the staged stream header, see [`Stage`].
+const STAGE_WORDS: usize = 320;
+
+/// Length of the four standard Huffman table segments in [`default_dht`].
+const DEFAULT_DHT_LEN: usize = 2 * (5 + 16 + DC_HUFF_TABLE_SIZE) + 2 * (5 + 16 + AC_HUFF_TABLE_SIZE);
+
 static JPEG_WAKER: AtomicWaker = AtomicWaker::new();
+
+/// The words [`feed_input`] has left to write.
+static FEED_PTR: AtomicPtr<u32> = AtomicPtr::new(core::ptr::null_mut());
+static FEED_LEN: AtomicUsize = AtomicUsize::new(0);
+
+/// MCUs - 1 of the image being decoded, see [`fix_nmcu`].
+static DECODE_NMCU: AtomicU32 = AtomicU32::new(0);
 
 /// JPEG codec interrupt handler.
 pub struct InterruptHandler<T: Instance> {
@@ -63,16 +90,25 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
     unsafe fn on_interrupt() {
         let regs = T::regs();
         let sr = regs.jpeg_sr().read();
-        // Disable any of the events that fired so we re-arm only after the task
-        // observes the flag. The flag itself stays asserted until the task
-        // clears it via CFR.
-        if sr.eocf() || sr.hpdf() {
+        let cr = regs.jpeg_cr().read();
+        // Disable the events that fired; the task re-enables them while it waits.
+        // The flags stay set until the task clears or handles them.
+        if cr.iftie() {
+            feed_isr::<T>();
+        }
+        if sr.hpdf() && cr.hpdie() {
+            regs.jpeg_cr().modify(|w| w.set_hpdie(false));
+            fix_nmcu::<T>();
+        }
+        let eoc = sr.eocf() && cr.eocie();
+        let ofne = sr.ofnef() && cr.ofneie();
+        if eoc || ofne {
             regs.jpeg_cr().modify(|w| {
-                if sr.eocf() {
+                if eoc {
                     w.set_eocie(false);
                 }
-                if sr.hpdf() {
-                    w.set_hpdie(false);
+                if ofne {
+                    w.set_ofneie(false);
                 }
             });
             JPEG_WAKER.wake();
@@ -102,11 +138,91 @@ pub enum ChromaSubsampling {
     S420,
 }
 
+/// Image size and format, and the geometry of its MCU-ordered pixel data.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct ImageInfo {
+    /// Image width in pixels.
+    pub width: u16,
+    /// Image height in pixels.
+    pub height: u16,
+    /// Color space.
+    pub color_space: ColorSpace,
+    /// Chroma subsampling. Ignored for `Grayscale`.
+    pub subsampling: ChromaSubsampling,
+}
+
+impl ImageInfo {
+    /// Read the image info from the header of a JPEG stream.
+    pub fn parse(jpeg: &[u8]) -> Result<Self, Error> {
+        Ok(parse_header(jpeg)?.info)
+    }
+
+    /// Luma blocks per MCU, horizontally and vertically.
+    const fn luma_blocks(&self) -> (usize, usize) {
+        match (self.color_space, self.subsampling) {
+            (ColorSpace::Grayscale, _) | (ColorSpace::YCbCr, ChromaSubsampling::S444) => (1, 1),
+            (ColorSpace::YCbCr, ChromaSubsampling::S422) => (2, 1),
+            (ColorSpace::YCbCr, ChromaSubsampling::S420) => (2, 2),
+        }
+    }
+
+    /// MCU width in pixels.
+    pub const fn mcu_width(&self) -> usize {
+        self.luma_blocks().0 * 8
+    }
+
+    /// MCU height in pixels.
+    pub const fn mcu_height(&self) -> usize {
+        self.luma_blocks().1 * 8
+    }
+
+    /// MCUs per row.
+    pub const fn mcus_x(&self) -> usize {
+        (self.width as usize).div_ceil(self.mcu_width())
+    }
+
+    /// MCU rows.
+    pub const fn mcus_y(&self) -> usize {
+        (self.height as usize).div_ceil(self.mcu_height())
+    }
+
+    /// Bytes of one MCU.
+    pub const fn mcu_len(&self) -> usize {
+        let (h, v) = self.luma_blocks();
+        let chroma = match self.color_space {
+            ColorSpace::Grayscale => 0,
+            ColorSpace::YCbCr => 2,
+        };
+        (h * v + chroma) * 64
+    }
+
+    /// Bytes of one MCU row.
+    pub const fn mcu_row_len(&self) -> usize {
+        self.mcus_x() * self.mcu_len()
+    }
+
+    /// Bytes of the whole MCU-ordered image.
+    pub const fn mcu_buffer_len(&self) -> usize {
+        self.mcus_y() * self.mcu_row_len()
+    }
+
+    /// Width and height of the Cb and Cr planes: the luma size divided by the
+    /// subsampling, rounded up. `(0, 0)` for grayscale.
+    pub const fn chroma_size(&self) -> (usize, usize) {
+        let (h, v) = self.luma_blocks();
+        match self.color_space {
+            ColorSpace::Grayscale => (0, 0),
+            ColorSpace::YCbCr => ((self.width as usize).div_ceil(h), (self.height as usize).div_ceil(v)),
+        }
+    }
+}
+
 /// Encode parameters.
 pub struct EncodeConfig {
-    /// Image width in pixels. Must be a multiple of the MCU width.
+    /// Image width in pixels.
     pub width: u16,
-    /// Image height in pixels. Must be a multiple of the MCU height.
+    /// Image height in pixels.
     pub height: u16,
     /// Color space.
     pub color_space: ColorSpace,
@@ -116,48 +232,43 @@ pub struct EncodeConfig {
     pub quality: u8,
 }
 
-/// Decode result describing the decoded image.
-#[derive(Copy, Clone, Debug)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
-pub struct DecodeInfo {
-    /// Image width in pixels.
-    pub width: u16,
-    /// Image height in pixels.
-    pub height: u16,
-    /// Color space found in the JPEG header.
-    pub color_space: ColorSpace,
-    /// Chroma subsampling found in the JPEG header.
-    pub subsampling: ChromaSubsampling,
-    /// Bytes written to the Y plane.
-    pub y_bytes: usize,
-    /// Bytes written to the Cb plane (0 for grayscale).
-    pub cb_bytes: usize,
-    /// Bytes written to the Cr plane (0 for grayscale).
-    pub cr_bytes: usize,
+impl EncodeConfig {
+    /// The image geometry.
+    pub const fn image(&self) -> ImageInfo {
+        ImageInfo {
+            width: self.width,
+            height: self.height,
+            color_space: self.color_space,
+            subsampling: self.subsampling,
+        }
+    }
 }
 
-/// Planar YCbCr input for [`Jpeg::encode_planar`].
+/// Planar Y/Cb/Cr pixels, for [`planar_to_mcu`] and [`Jpeg::encode_planar`].
+///
+/// Rows are tightly packed: the luma stride is the image width, the chroma
+/// stride the chroma width of [`ImageInfo::chroma_size`].
 pub struct PlanarYCbCr<'a> {
     /// Luma plane, `width × height` bytes.
     pub y: &'a [u8],
-    /// Cb plane, sized per the chroma subsampling.
+    /// Cb plane, sized per [`ImageInfo::chroma_size`]. Unused for grayscale.
     pub cb: &'a [u8],
-    /// Cr plane, sized per the chroma subsampling.
+    /// Cr plane, sized per [`ImageInfo::chroma_size`]. Unused for grayscale.
     pub cr: &'a [u8],
 }
 
-/// Planar YCbCr output for [`Jpeg::decode`].
+/// Planar Y/Cb/Cr output of [`mcu_to_planar`]. Same layout as [`PlanarYCbCr`].
 pub struct PlanarYCbCrMut<'a> {
-    /// Luma plane.
+    /// Luma plane, `width × height` bytes.
     pub y: &'a mut [u8],
-    /// Cb plane (may be empty for grayscale).
+    /// Cb plane, sized per [`ImageInfo::chroma_size`]. Unused for grayscale.
     pub cb: &'a mut [u8],
-    /// Cr plane (may be empty for grayscale).
+    /// Cr plane, sized per [`ImageInfo::chroma_size`]. Unused for grayscale.
     pub cr: &'a mut [u8],
 }
 
 /// JPEG driver errors.
-#[derive(Debug)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum Error {
     /// Output buffer is smaller than the produced JPEG / decoded image.
@@ -166,8 +277,10 @@ pub enum Error {
     InputTruncated,
     /// JPEG features that aren't supported (progressive, 12-bit, RGB/CMYK source, etc).
     Unsupported,
-    /// Encode parameters are invalid (zero dimensions, out-of-range quality, dimensions
-    /// not a multiple of the MCU size, mismatched buffer sizes, etc).
+    /// The JPEG stream is malformed, or decodes to a different size than its header says.
+    InvalidData,
+    /// Parameters are invalid (zero dimensions, out-of-range quality, mismatched
+    /// or misaligned buffers, etc).
     InvalidConfig,
 }
 
@@ -226,132 +339,52 @@ impl<'d, T: Instance> Jpeg<'d, T, Blocking> {
 
 impl<'d, T: Instance, M: Mode> Jpeg<'d, T, M> {
     fn init_peripheral() {
-        debug!("jpeg init: rcc enable_and_reset");
         rcc::enable_and_reset::<T>();
 
-        // Per ST HAL: turn on JCEN, stop any in-flight conversion, mask all
-        // IRQs/DMA, flush both FIFOs, and clear all flags before touching the
-        // table memory. The HUFFENC/QMEM RAMs are only writable while JCEN=1.
-        debug!("jpeg init: register setup");
-        let regs = T::regs();
-        regs.jpeg_cr().write(|w| w.set_jcen(true));
-        regs.jpeg_confr0().write(|w| w.set_start(false));
-        regs.jpeg_cr().modify(|w| {
-            w.set_iftie(false);
-            w.set_ifnfie(false);
-            w.set_oftie(false);
-            w.set_ofneie(false);
-            w.set_eocie(false);
-            w.set_hpdie(false);
-            w.set_idmaen(false);
-            w.set_odmaen(false);
-            w.set_iff(true);
-            w.set_off(true);
-        });
-        regs.jpeg_cfr().write(|w| {
-            w.set_ceocf(true);
-            w.set_chpdf(true);
-        });
+        // Per ST HAL: turn on JCEN, then stop the codec and reset its FIFOs,
+        // interrupts and flags. The HUFFENC/QMEM RAMs are only writable while JCEN=1.
+        T::regs().jpeg_cr().write(|w| w.set_jcen(true));
+        stop_codec::<T>();
 
         // Load the standard Annex K Huffman encoding tables once. They are
         // constant across all encodes, so we don't reload per call.
-        debug!("jpeg init: load_huffenc");
         load_huffenc::<T>();
-        debug!("jpeg init: done");
     }
 }
 
 impl<'d, T: Instance> Jpeg<'d, T, Async> {
     /// Encode a raw, MCU-ordered pixel buffer into a JPEG (with full JFIF header) in `dst`.
     ///
-    /// `src` layout depends on `cfg`:
-    /// - `Grayscale`: tightly packed Y bytes, row-major, exactly `width*height` bytes.
-    /// - `YCbCr`: per-MCU, all 8×8 luma blocks in raster order followed by the
-    ///   Cb 8×8 block then the Cr 8×8 block. Total size:
-    ///   - 4:2:0 → `width*height*3/2`
-    ///   - 4:2:2 → `width*height*2`
-    ///   - 4:4:4 → `width*height*3`
-    ///
-    /// Returns the number of bytes written to `dst`.
+    /// `src` holds [`ImageInfo::mcu_buffer_len`] bytes of MCU-ordered pixels for
+    /// `cfg.image()` and must be 4-byte aligned. Returns the number of bytes
+    /// written to `dst`.
     pub async fn encode(&mut self, src: &[u8], cfg: &EncodeConfig, dst: &mut [u8]) -> Result<usize, Error> {
-        validate_encode_config(cfg)?;
-
-        let expected_input = mcu_ordered_input_size(cfg);
-        if src.len() != expected_input {
-            return Err(Error::InvalidConfig);
-        }
-
-        // Emit JFIF header into the front of dst.
+        validate_encode(src, cfg)?;
         let header_len = emit_jfif_header(cfg, dst)?;
+        let (payload_at, payload) = payload_words(dst, header_len, BURST_WORDS)?;
 
-        // EOI is two bytes; the entropy data goes between header and EOI.
-        if dst.len() < header_len + 2 {
-            return Err(Error::OutputTooSmall);
-        }
-        // The codec output DMA needs a word-aligned destination, but the header
-        // length is arbitrary: write the payload at the next aligned address
-        // and move it down onto the header afterwards.
-        let pad = (dst.as_ptr() as usize + header_len).wrapping_neg() % 4;
-        let payload_at = header_len + pad;
-        if dst.len() < payload_at + 2 + 4 {
-            return Err(Error::OutputTooSmall);
-        }
-        let payload_room = (dst.len() - payload_at - 2) & !3;
-
-        // Configure peripheral for encode.
         configure_encode::<T>(cfg);
+        let _stop = StopOnDrop::<T>::new();
 
-        // Match the ST HAL `JPEG_Init_Process` sequence: stop the codec, mask
-        // all interrupts and DMA, flush both FIFOs, clear flags. Then START
-        // the codec, then arm DMA + IRQ. JCEN was already turned on in `new`.
-        let regs = T::regs();
-        regs.jpeg_confr0().write(|w| w.set_start(false));
-        regs.jpeg_cr().modify(|w| {
-            w.set_iftie(false);
-            w.set_ifnfie(false);
-            w.set_oftie(false);
-            w.set_ofneie(false);
-            w.set_eocie(false);
-            w.set_hpdie(false);
-            w.set_idmaen(false);
-            w.set_odmaen(false);
-            w.set_iff(true);
-            w.set_off(true);
-        });
-        regs.jpeg_cfr().write(|w| {
-            w.set_ceocf(true);
-            w.set_chpdf(true);
-        });
+        let src_words = words(src);
+        T::regs().jpeg_confr0().write(|w| w.set_start(true));
 
-        // Run the codec.
-        debug!("jpeg encode: entering run_codec");
-        let dst_payload = &mut dst[payload_at..payload_at + payload_room];
-        let payload_bytes = run_codec::<T>(&mut self.indma, &mut self.outdma, src, dst_payload).await?;
-        dst.copy_within(payload_at..payload_at + payload_bytes, header_len);
-        debug!("jpeg encode: run_codec done, {} bytes", payload_bytes);
-
-        // Stop the codec and tear down DMA / IRQ enables.
-        regs.jpeg_confr0().write(|w| w.set_start(false));
-        regs.jpeg_cr().modify(|w| {
-            w.set_idmaen(false);
-            w.set_odmaen(false);
-            w.set_eocie(false);
-        });
-
-        // Append EOI marker.
-        let eoi_at = header_len + payload_bytes;
-        if dst.len() < eoi_at + 2 {
-            return Err(Error::OutputTooSmall);
-        }
-        dst[eoi_at] = 0xFF;
-        dst[eoi_at + 1] = 0xD9;
-
-        Ok(eoi_at + 2)
+        let mcu_words = cfg.image().mcu_len() / 4;
+        let input = async {
+            write_input::<T>(&mut self.indma, src_words, mcu_words).await;
+            core::future::pending::<()>().await
+        };
+        let output = read_output::<T>(&mut self.outdma, payload);
+        let words = match select(output, input).await {
+            Either::First(r) => r?,
+            Either::Second(()) => unreachable!(),
+        };
+        Ok(finish_encode(dst, header_len, payload_at, words * 4))
     }
 
     /// Encode planar Y/Cb/Cr into a JPEG. The driver shuffles `planes` into MCU
-    /// order in the caller-supplied `scratch` buffer (which must be exactly the
-    /// MCU-ordered input size for `cfg`), then runs [`encode`](Jpeg::encode).
+    /// order in `scratch` (at least [`ImageInfo::mcu_buffer_len`] bytes, 4-byte
+    /// aligned), then runs [`encode`](Jpeg::encode).
     pub async fn encode_planar(
         &mut self,
         planes: PlanarYCbCr<'_>,
@@ -359,614 +392,438 @@ impl<'d, T: Instance> Jpeg<'d, T, Async> {
         cfg: &EncodeConfig,
         dst: &mut [u8],
     ) -> Result<usize, Error> {
-        if cfg.color_space != ColorSpace::YCbCr {
-            return Err(Error::InvalidConfig);
-        }
-        validate_encode_config(cfg)?;
-
-        let expected_scratch = mcu_ordered_input_size(cfg);
-        if scratch.len() != expected_scratch {
-            return Err(Error::InvalidConfig);
-        }
-        let (y_size, c_w, c_h) = ycbcr_plane_dims(cfg);
-        if planes.y.len() != y_size || planes.cb.len() != c_w * c_h || planes.cr.len() != c_w * c_h {
-            return Err(Error::InvalidConfig);
-        }
-
-        planar_to_mcu(&planes, cfg, scratch);
+        let len = cfg.image().mcu_buffer_len();
+        let scratch = scratch.get_mut(..len).ok_or(Error::InvalidConfig)?;
+        planar_to_mcu(&cfg.image(), planes, scratch)?;
         self.encode(scratch, cfg, dst).await
     }
 
-    /// Decode a JPEG bitstream into planar Y/Cb/Cr.
+    /// Decode a baseline JPEG into MCU-ordered pixels.
     ///
-    /// The peripheral parses the JFIF header in hardware (`HDR=1`); after the
-    /// HPDF interrupt the driver reads back the image dimensions and color
-    /// space, then runs the codec into an MCU-row staging buffer that gets
-    /// scattered into the caller's plane buffers.
-    pub async fn decode(&mut self, src: &[u8], mut dst: PlanarYCbCrMut<'_>) -> Result<DecodeInfo, Error> {
-        if src.as_ptr() as usize % 4 != 0 {
-            return Err(Error::InvalidConfig);
-        }
-        // Feed the leading full words via aligned u32 access; the trailing
-        // 0..3 bytes are packed into a final word with zero padding (the codec
-        // signals EOC once it has consumed all the JPEG data, so trailing
-        // zeros after EOI are harmless).
-        let full_words = src.len() / 4;
-        let tail_bytes = src.len() % 4;
-        let src_words = unsafe { core::slice::from_raw_parts(src.as_ptr() as *const u32, full_words) };
-        let tail_word: u32 = if tail_bytes > 0 {
-            let mut t = [0u8; 4];
-            t[..tail_bytes].copy_from_slice(&src[full_words * 4..]);
-            u32::from_le_bytes(t)
-        } else {
-            0
+    /// `dst` must be 4-byte aligned and hold at least
+    /// [`ImageInfo::mcu_buffer_len`] bytes for the image (see
+    /// [`ImageInfo::parse`]). `src` may have any alignment and length; bytes
+    /// after the end-of-image marker are ignored. Returns the image info.
+    pub async fn decode(&mut self, src: &[u8], dst: &mut [u8]) -> Result<ImageInfo, Error> {
+        let header = parse_header(src)?;
+        let info = header.info;
+        let out = decode_dst(dst, &info)?;
+
+        let stage = stage_header(src, &header)?;
+        let body = words(&src[stage.src_at..]);
+        let tail: heapless::Vec<u32, 2> = tail_words(&src[stage.src_at + body.len() * 4..]).collect();
+
+        start_decode::<T>(&info, true);
+        let _stop = StopOnDrop::<T>::new();
+        // The input goes through the interrupt handler: with DMA, the codec
+        // stops requesting input after the first DMA transfer of a decode.
+        let input = async {
+            for part in [&stage.words[..stage.len], body, &tail] {
+                feed_input::<T>(part).await;
+            }
+            core::future::pending::<()>().await;
         };
-        let total_words = full_words + if tail_bytes > 0 { 1 } else { 0 };
-        let word_at = |i: usize| -> u32 { if i < full_words { src_words[i] } else { tail_word } };
-
-        let regs = T::regs();
-
-        // Reset peripheral state. JCEN was set in `new` and stays on.
-        regs.jpeg_confr0().write(|w| w.set_start(false));
-        regs.jpeg_cr().modify(|w| {
-            w.set_iftie(false);
-            w.set_ifnfie(false);
-            w.set_oftie(false);
-            w.set_ofneie(false);
-            w.set_eocie(false);
-            w.set_hpdie(false);
-            w.set_idmaen(false);
-            w.set_odmaen(false);
-            w.set_iff(true);
-            w.set_off(true);
-        });
-        regs.jpeg_cfr().write(|w| {
-            w.set_ceocf(true);
-            w.set_chpdf(true);
-        });
-
-        // Configure: decode + HW header parsing.
-        regs.jpeg_confr1().write(|w| {
-            w.set_de(true);
-            w.set_hdr(true);
-        });
-
-        // Start the codec.
-        regs.jpeg_confr0().write(|w| w.set_start(true));
-
-        // CPU-driven feed of the bitstream until HPDF (header parsed) or EOC.
-        let mut in_idx = 0usize;
-        loop {
-            let sr = regs.jpeg_sr().read();
-            if sr.hpdf() || sr.eocf() {
-                break;
-            }
-            if sr.ifnff() && in_idx < total_words {
-                regs.jpeg_dir().write(|w| w.set_datain(word_at(in_idx)));
-                in_idx += 1;
-            } else {
-                if in_idx >= total_words {
-                    return Err(Error::InputTruncated);
-                }
-                embassy_futures::yield_now().await;
-            }
-        }
-
-        // Read back image params from CONFRx.
-        let info = read_decode_info::<T>()?;
-
-        // Validate output sizing.
-        let (y_size, c_w, c_h) = match info.color_space {
-            ColorSpace::Grayscale => (info.width as usize * info.height as usize, 0, 0),
-            ColorSpace::YCbCr => {
-                let (y, cw, ch) = ycbcr_plane_dims_for(info.width, info.height, info.subsampling);
-                (y, cw, ch)
-            }
+        let output = read_output::<T>(&mut self.outdma, out);
+        let words = match select(output, input).await {
+            Either::First(r) => r.map_err(|_| Error::InvalidData)?,
+            Either::Second(()) => unreachable!(),
         };
-        let c_size = c_w * c_h;
-        if dst.y.len() < y_size
-            || (matches!(info.color_space, ColorSpace::YCbCr) && (dst.cb.len() < c_size || dst.cr.len() < c_size))
-        {
-            // Abort the codec.
-            regs.jpeg_confr0().write(|w| w.set_start(false));
-            return Err(Error::OutputTooSmall);
-        }
-
-        // Clear HPDF; continue feeding input + draining output until EOC.
-        regs.jpeg_cfr().write(|w| w.set_chpdf(true));
-        let y_cap = dst.y.len();
-        let cb_cap = dst.cb.len();
-        let cr_cap = dst.cr.len();
-        let (y_pos, c_pos) = {
-            let mut sink = PlanarSink {
-                info,
-                y_w: info.width as usize,
-                c_w,
-                y_pos: 0,
-                c_pos: 0,
-                dst: &mut dst,
-            };
-            loop {
-                let sr = regs.jpeg_sr().read();
-                let mut did_io = false;
-                if sr.ifnff() && in_idx < src_words.len() {
-                    regs.jpeg_dir().write(|w| w.set_datain(src_words[in_idx]));
-                    in_idx += 1;
-                    did_io = true;
-                }
-                if sr.ofnef() {
-                    let word = regs.jpeg_dor().read().dataout();
-                    sink.push(&word.to_le_bytes());
-                    did_io = true;
-                }
-                if sr.eocf() {
-                    while regs.jpeg_sr().read().ofnef() {
-                        let word = regs.jpeg_dor().read().dataout();
-                        sink.push(&word.to_le_bytes());
-                    }
-                    regs.jpeg_cfr().write(|w| w.set_ceocf(true));
-                    break;
-                }
-                if !did_io {
-                    embassy_futures::yield_now().await;
-                }
-            }
-            (sink.y_pos, sink.c_pos)
-        };
-
-        regs.jpeg_confr0().write(|w| w.set_start(false));
-
-        Ok(DecodeInfo {
-            y_bytes: y_pos.min(y_cap),
-            cb_bytes: c_pos.min(cb_cap),
-            cr_bytes: c_pos.min(cr_cap),
-            ..info
-        })
+        check_decoded(&info, words)
     }
 }
 
 impl<'d, T: Instance, M: Mode> Jpeg<'d, T, M> {
-    /// Blocking variant of encode — drives the codec FIFOs with the CPU.
-    /// Available in both [`Async`] and [`Blocking`] modes; useful when no DMA
-    /// channel is available.
+    /// Blocking variant of [`encode`](Jpeg::encode) — drives the codec FIFOs
+    /// with the CPU. Available in both [`Async`] and [`Blocking`] modes.
     pub fn encode_blocking(&mut self, src: &[u8], cfg: &EncodeConfig, dst: &mut [u8]) -> Result<usize, Error> {
-        validate_encode_config(cfg)?;
-
-        let expected_input = mcu_ordered_input_size(cfg);
-        if src.len() != expected_input {
-            return Err(Error::InvalidConfig);
-        }
-        if src.as_ptr() as usize % 4 != 0 || src.len() % 4 != 0 {
-            return Err(Error::InvalidConfig);
-        }
-
+        validate_encode(src, cfg)?;
         let header_len = emit_jfif_header(cfg, dst)?;
-        if dst.len() < header_len + 2 {
-            return Err(Error::OutputTooSmall);
-        }
-        let payload_room = dst.len() - header_len - 2;
-        let payload_word_cap = payload_room / 4;
+        let (payload_at, payload) = payload_words(dst, header_len, 1)?;
 
         configure_encode::<T>(cfg);
+        let _stop = StopOnDrop::<T>::new();
+        T::regs().jpeg_confr0().write(|w| w.set_start(true));
 
-        let regs = T::regs();
-        regs.jpeg_confr0().write(|w| w.set_start(false));
-        regs.jpeg_cr().modify(|w| {
-            w.set_iftie(false);
-            w.set_ifnfie(false);
-            w.set_oftie(false);
-            w.set_ofneie(false);
-            w.set_eocie(false);
-            w.set_hpdie(false);
-            w.set_idmaen(false);
-            w.set_odmaen(false);
-            w.set_iff(true);
-            w.set_off(true);
-        });
-        regs.jpeg_cfr().write(|w| {
-            w.set_ceocf(true);
-            w.set_chpdf(true);
-        });
-
-        let src_words = unsafe { core::slice::from_raw_parts(src.as_ptr() as *const u32, src.len() / 4) };
-        let payload = &mut dst[header_len..header_len + payload_room];
-
-        regs.jpeg_confr0().write(|w| w.set_start(true));
-
-        let mut in_idx = 0usize;
-        let mut out_idx = 0usize;
-        loop {
-            let sr = regs.jpeg_sr().read();
-            let mut did_io = false;
-            if sr.ifnff() && in_idx < src_words.len() {
-                regs.jpeg_dir().write(|w| w.set_datain(src_words[in_idx]));
-                in_idx += 1;
-                did_io = true;
-            }
-            if sr.ofnef() && out_idx < payload_word_cap {
-                let word = regs.jpeg_dor().read().dataout();
-                let off = out_idx * 4;
-                payload[off..off + 4].copy_from_slice(&word.to_le_bytes());
-                out_idx += 1;
-                did_io = true;
-            }
-            if sr.eocf() {
-                while regs.jpeg_sr().read().ofnef() && out_idx < payload_word_cap {
-                    let word = regs.jpeg_dor().read().dataout();
-                    let off = out_idx * 4;
-                    payload[off..off + 4].copy_from_slice(&word.to_le_bytes());
-                    out_idx += 1;
-                }
-                regs.jpeg_cfr().write(|w| w.set_ceocf(true));
-                break;
-            }
-            if !did_io && out_idx >= payload_word_cap {
-                regs.jpeg_confr0().write(|w| w.set_start(false));
-                return Err(Error::OutputTooSmall);
-            }
-        }
-
-        regs.jpeg_confr0().write(|w| w.set_start(false));
-
-        let payload_bytes = out_idx * 4;
-        let eoi_at = header_len + payload_bytes;
-        if dst.len() < eoi_at + 2 {
-            return Err(Error::OutputTooSmall);
-        }
-        dst[eoi_at] = 0xFF;
-        dst[eoi_at + 1] = 0xD9;
-        Ok(eoi_at + 2)
+        let mut input = words(src).iter().copied();
+        let words = run_blocking::<T>(|| input.next(), payload)?;
+        Ok(finish_encode(dst, header_len, payload_at, words * 4))
     }
 
-    /// Blocking variant of decode. The async decode is already CPU-driven;
-    /// this version simply doesn't yield to the executor. Available in both
+    /// Blocking variant of [`decode`](Jpeg::decode). Available in both
     /// [`Async`] and [`Blocking`] modes.
-    pub fn decode_blocking(&mut self, src: &[u8], mut dst: PlanarYCbCrMut<'_>) -> Result<DecodeInfo, Error> {
-        if src.as_ptr() as usize % 4 != 0 {
-            return Err(Error::InvalidConfig);
-        }
-        let full_words = src.len() / 4;
-        let tail_bytes = src.len() % 4;
-        let src_words = unsafe { core::slice::from_raw_parts(src.as_ptr() as *const u32, full_words) };
-        let tail_word: u32 = if tail_bytes > 0 {
-            let mut t = [0u8; 4];
-            t[..tail_bytes].copy_from_slice(&src[full_words * 4..]);
-            u32::from_le_bytes(t)
-        } else {
-            0
-        };
-        let total_words = full_words + if tail_bytes > 0 { 1 } else { 0 };
-        let word_at = |i: usize| -> u32 { if i < full_words { src_words[i] } else { tail_word } };
+    pub fn decode_blocking(&mut self, src: &[u8], dst: &mut [u8]) -> Result<ImageInfo, Error> {
+        let header = parse_header(src)?;
+        let info = header.info;
+        let out = decode_dst(dst, &info)?;
 
-        let regs = T::regs();
-        regs.jpeg_confr0().write(|w| w.set_start(false));
-        regs.jpeg_cr().modify(|w| {
-            w.set_iftie(false);
-            w.set_ifnfie(false);
-            w.set_oftie(false);
-            w.set_ofneie(false);
-            w.set_eocie(false);
-            w.set_hpdie(false);
-            w.set_idmaen(false);
-            w.set_odmaen(false);
-            w.set_iff(true);
-            w.set_off(true);
-        });
-        regs.jpeg_cfr().write(|w| {
-            w.set_ceocf(true);
-            w.set_chpdf(true);
-        });
+        let stage = stage_header(src, &header)?;
+        let mut input = stage.words[..stage.len]
+            .iter()
+            .copied()
+            .chain(tail_words(&src[stage.src_at..]));
 
-        regs.jpeg_confr1().write(|w| {
-            w.set_de(true);
-            w.set_hdr(true);
-        });
-        regs.jpeg_confr0().write(|w| w.set_start(true));
-
-        let mut in_idx = 0usize;
-        loop {
-            let sr = regs.jpeg_sr().read();
-            if sr.hpdf() || sr.eocf() {
-                break;
-            }
-            if sr.ifnff() && in_idx < total_words {
-                regs.jpeg_dir().write(|w| w.set_datain(word_at(in_idx)));
-                in_idx += 1;
-            } else if in_idx >= total_words {
-                return Err(Error::InputTruncated);
-            }
-        }
-
-        let info = read_decode_info::<T>()?;
-
-        let (y_size, c_w, c_h) = match info.color_space {
-            ColorSpace::Grayscale => (info.width as usize * info.height as usize, 0, 0),
-            ColorSpace::YCbCr => ycbcr_plane_dims_for(info.width, info.height, info.subsampling),
-        };
-        let c_size = c_w * c_h;
-        if dst.y.len() < y_size
-            || (matches!(info.color_space, ColorSpace::YCbCr) && (dst.cb.len() < c_size || dst.cr.len() < c_size))
-        {
-            regs.jpeg_confr0().write(|w| w.set_start(false));
-            return Err(Error::OutputTooSmall);
-        }
-
-        regs.jpeg_cfr().write(|w| w.set_chpdf(true));
-        let y_cap = dst.y.len();
-        let cb_cap = dst.cb.len();
-        let cr_cap = dst.cr.len();
-        let (y_pos, c_pos) = {
-            let mut sink = PlanarSink {
-                info,
-                y_w: info.width as usize,
-                c_w,
-                y_pos: 0,
-                c_pos: 0,
-                dst: &mut dst,
-            };
-            loop {
-                let sr = regs.jpeg_sr().read();
-                if sr.ifnff() && in_idx < total_words {
-                    regs.jpeg_dir().write(|w| w.set_datain(word_at(in_idx)));
-                    in_idx += 1;
-                }
-                if sr.ofnef() {
-                    let word = regs.jpeg_dor().read().dataout();
-                    sink.push(&word.to_le_bytes());
-                }
-                if sr.eocf() {
-                    while regs.jpeg_sr().read().ofnef() {
-                        let word = regs.jpeg_dor().read().dataout();
-                        sink.push(&word.to_le_bytes());
-                    }
-                    regs.jpeg_cfr().write(|w| w.set_ceocf(true));
-                    break;
-                }
-            }
-            (sink.y_pos, sink.c_pos)
-        };
-
-        regs.jpeg_confr0().write(|w| w.set_start(false));
-
-        Ok(DecodeInfo {
-            y_bytes: y_pos.min(y_cap),
-            cb_bytes: c_pos.min(cb_cap),
-            cr_bytes: c_pos.min(cr_cap),
-            ..info
-        })
+        start_decode::<T>(&info, false);
+        let _stop = StopOnDrop::<T>::new();
+        let words = run_blocking::<T>(|| input.next(), out).map_err(|_| Error::InvalidData)?;
+        check_decoded(&info, words)
     }
 }
 
 // ===== Codec orchestration =====
 
-async fn run_codec<'d, T: Instance>(
-    indma: &mut ChannelAndRequest<'d>,
-    outdma: &mut ChannelAndRequest<'d>,
-    src: &[u8],
-    dst: &mut [u8],
-) -> Result<usize, Error> {
-    // The JPEG_DIR / JPEG_DOR registers are 32-bit. Buffers must be 4-byte
-    // aligned and a multiple of 4 bytes long; we walk them as &[u32].
-    if src.as_ptr() as usize % 4 != 0 || src.len() % 4 != 0 {
-        return Err(Error::InvalidConfig);
-    }
-    if dst.as_ptr() as usize % 4 != 0 || dst.len() < 4 {
-        return Err(Error::OutputTooSmall);
-    }
-    let src_words = unsafe { core::slice::from_raw_parts(src.as_ptr() as *const u32, src.len() / 4) };
-    let dst_word_len = dst.len() / 4;
-    let dst_words = unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u32, dst_word_len) };
+/// Stops the codec when dropped, also when an operation is cancelled.
+struct StopOnDrop<T: Instance>(PhantomData<T>);
 
+impl<T: Instance> StopOnDrop<T> {
+    fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<T: Instance> Drop for StopOnDrop<T> {
+    fn drop(&mut self) {
+        stop_codec::<T>();
+    }
+}
+
+/// Stop the codec, mask its interrupts and DMA requests, flush both FIFOs and
+/// clear the flags, as ST HAL `JPEG_Init_Process` does.
+fn stop_codec<T: Instance>() {
     let regs = T::regs();
-    let dir_ptr = regs.jpeg_dir().as_ptr() as *mut u32;
-    let dor_ptr = regs.jpeg_dor().as_ptr() as *mut u32;
+    regs.jpeg_confr0().write(|w| w.set_start(false));
+    regs.jpeg_cr().modify(|w| {
+        w.set_iftie(false);
+        w.set_ifnfie(false);
+        w.set_oftie(false);
+        w.set_ofneie(false);
+        w.set_eocie(false);
+        w.set_hpdie(false);
+        w.set_idmaen(false);
+        w.set_odmaen(false);
+        w.set_iff(true);
+        w.set_off(true);
+    });
+    regs.jpeg_cfr().write(|w| {
+        w.set_ceocf(true);
+        w.set_chpdf(true);
+    });
+}
 
-    // The JPEG peripheral only asserts its DMA request line for bursts above
-    // ~2 beats: ST Cube uses burst-of-8, we mirror that. On N6 it
-    // also sits behind RISAF, so DMA transactions need SSEC=DSEC=1.
-    // Other backends use their native burst encoding.
-    #[cfg(gpdma)]
-    let opts = TransferOptions {
+/// Start decoding an image. With `irq`, the header-parsed interrupt calls
+/// [`fix_nmcu`], which DMA-fed input needs.
+fn start_decode<T: Instance>(info: &ImageInfo, irq: bool) {
+    stop_codec::<T>();
+    DECODE_NMCU.store((info.mcus_x() * info.mcus_y() - 1) as u32, Ordering::Relaxed);
+    let regs = T::regs();
+    regs.jpeg_confr1().write(|w| {
+        w.set_de(true);
+        w.set_hdr(true);
+    });
+    regs.jpeg_cr().modify(|w| w.set_hpdie(irq));
+    regs.jpeg_confr0().write(|w| w.set_start(true));
+}
+
+/// Correct the MCU count the header parser derived from the image size.
+///
+/// The parser sets NMCU to `width × height / MCU pixels - 1`, which is short
+/// when the size isn't a multiple of the MCU size. The codec then stops
+/// requesting input DMA after that many MCUs (CPU-fed input is unaffected).
+fn fix_nmcu<T: Instance>() {
+    let nmcu = DECODE_NMCU.load(Ordering::Relaxed);
+    T::regs().jpeg_confr2().write(|w| w.set_nmcu(nmcu));
+}
+
+fn dir_ptr<T: Instance>() -> *mut u32 {
+    T::regs().jpeg_dir().as_ptr() as *mut u32
+}
+
+fn dor_ptr<T: Instance>() -> *mut u32 {
+    T::regs().jpeg_dor().as_ptr() as *mut u32
+}
+
+fn dma_options() -> TransferOptions {
+    // RM0486 46.3.3 describes 16-byte bursts on the 32-byte FIFOs, but the
+    // codec stalls after a few of them, in both directions; 32-byte bursts
+    // work. On N6 the codec sits behind RISAF, so the DMA transactions need
+    // SSEC=DSEC=1.
+    TransferOptions {
         priority: crate::dma::Priority::High,
         #[cfg(stm32n6)]
         secure: true,
         burst_length: crate::dma::Burst::_8Beats,
         ..Default::default()
-    };
-    #[cfg(not(gpdma))]
-    let opts = TransferOptions {
-        priority: crate::dma::Priority::High,
-        pburst: crate::dma::Burst::Incr8,
-        mburst: crate::dma::Burst::Incr8,
-        ..Default::default()
-    };
+    }
+}
 
-    debug!("run_codec: arming DMAs");
-    let in_xfer = unsafe { indma.write_raw(src_words, dir_ptr, opts) };
-    let out_xfer = unsafe { outdma.read_raw(dor_ptr, dst_words, opts) };
+/// View a word-aligned byte slice as words. Trailing bytes are ignored.
+fn words(bytes: &[u8]) -> &[u32] {
+    debug_assert!((bytes.as_ptr() as usize).is_multiple_of(4));
+    unsafe { core::slice::from_raw_parts(bytes.as_ptr() as *const u32, bytes.len() / 4) }
+}
 
-    debug!("run_codec: enabling JPEG IDMA/ODMA/EOCIE");
-    regs.jpeg_cr().modify(|w| {
-        w.set_idmaen(true);
-        w.set_odmaen(true);
-        w.set_eocie(true);
-    });
-    debug!("run_codec: starting codec");
-    regs.jpeg_confr0().write(|w| w.set_start(true));
-    debug!("run_codec: awaiting EOC vs out_xfer");
+fn words_mut(bytes: &mut [u8]) -> &mut [u32] {
+    debug_assert!((bytes.as_ptr() as usize).is_multiple_of(4));
+    unsafe { core::slice::from_raw_parts_mut(bytes.as_mut_ptr() as *mut u32, bytes.len() / 4) }
+}
 
-    // Mirror the usart.rs::inner_read pattern: keep the unfinished out_xfer
-    // alive in the second arm so we can query get_remaining_transfers().
-    let eoc = core::future::poll_fn(|cx| {
+/// Packs a byte stream into the little-endian words the codec reads.
+#[derive(Default)]
+struct Packer {
+    word: u32,
+    len: u8,
+}
+
+impl Packer {
+    fn push(&mut self, b: u8) -> Option<u32> {
+        self.word |= (b as u32) << (8 * self.len);
+        self.len += 1;
+        if self.len == 4 { self.flush() } else { None }
+    }
+
+    /// Take the pending bytes, zero-padded to a word.
+    fn flush(&mut self) -> Option<u32> {
+        let word = (self.len > 0).then_some(self.word);
+        *self = Self::default();
+        word
+    }
+}
+
+/// Write `words` to the input FIFO from the interrupt handler, which fills
+/// the FIFO whenever it is at least half empty.
+async fn feed_input<T: Instance>(words: &[u32]) {
+    if words.is_empty() {
+        return;
+    }
+    FEED_PTR.store(words.as_ptr() as *mut u32, Ordering::Relaxed);
+    FEED_LEN.store(words.len(), Ordering::Release);
+    T::regs().jpeg_cr().modify(|w| w.set_iftie(true));
+    core::future::poll_fn(|cx| {
         JPEG_WAKER.register(cx.waker());
-        let sr = regs.jpeg_sr().read();
-        if sr.eocf() {
+        if FEED_LEN.load(Ordering::Acquire) == 0 {
             core::task::Poll::Ready(())
         } else {
-            regs.jpeg_cr().modify(|w| w.set_eocie(true));
             core::task::Poll::Pending
         }
-    });
+    })
+    .await;
+}
 
-    use embassy_futures::select::{Either, select};
-    let mut out_xfer = out_xfer;
-    let bytes = match select(&mut out_xfer, eoc).await {
-        Either::First(()) => {
-            drop(out_xfer);
-            // Output buffer filled before EOC — caller's dst is too small.
-            regs.jpeg_cfr().write(|w| w.set_ceocf(true));
+/// The interrupt side of [`feed_input`].
+fn feed_isr<T: Instance>() {
+    let regs = T::regs();
+    let mut ptr = FEED_PTR.load(Ordering::Relaxed);
+    let mut len = FEED_LEN.load(Ordering::Acquire);
+    while len > 0 && regs.jpeg_sr().read().ifnff() {
+        // SAFETY: `feed_input` keeps the words alive while `len` is nonzero
+        // and IFTIE is set; cancelling it stops the codec, which clears IFTIE.
+        regs.jpeg_dir().write(|w| w.set_datain(unsafe { ptr.read() }));
+        ptr = ptr.wrapping_add(1);
+        len -= 1;
+    }
+    FEED_PTR.store(ptr, Ordering::Relaxed);
+    FEED_LEN.store(len, Ordering::Release);
+    if len == 0 {
+        regs.jpeg_cr().modify(|w| w.set_iftie(false));
+        JPEG_WAKER.wake();
+    }
+}
+
+/// Wait for the end of conversion, or for output nobody reads.
+async fn wait_eoc_or_output<T: Instance>(output: bool) -> pac::jpeg::regs::JpegSr {
+    let regs = T::regs();
+    core::future::poll_fn(|cx| {
+        JPEG_WAKER.register(cx.waker());
+        let sr = regs.jpeg_sr().read();
+        if sr.eocf() || (output && sr.ofnef()) {
+            core::task::Poll::Ready(sr)
+        } else {
             regs.jpeg_cr().modify(|w| {
-                w.set_idmaen(false);
-                w.set_odmaen(false);
-                w.set_eocie(false);
+                w.set_eocie(true);
+                w.set_ofneie(output);
             });
-            drop(in_xfer);
-            return Err(Error::OutputTooSmall);
+            core::task::Poll::Pending
         }
-        Either::Second(()) => {
-            // The DMA may have stopped a few words short of fully draining
-            // the output FIFO after EOC. We have access to the channel's
-            // remaining count from the unfinished transfer, but the codec
-            // typically holds 1-4 trailing words in its output FIFO that
-            // never get DMA'd. Tail-drain via CPU.
-            let mut written = (dst_word_len.saturating_sub(out_xfer.get_remaining_transfers() as usize)) * 4;
-            drop(out_xfer);
-            while regs.jpeg_sr().read().ofnef() && written / 4 < dst_word_len {
-                let word = regs.jpeg_dor().read().dataout();
-                let idx = written / 4;
-                dst_words[idx] = word;
-                written += 4;
-            }
-            regs.jpeg_cfr().write(|w| w.set_ceocf(true));
-            written
-        }
-    };
-
-    regs.jpeg_cr().modify(|w| {
-        w.set_idmaen(false);
-        w.set_odmaen(false);
-        w.set_eocie(false);
-    });
-    drop(in_xfer);
-
-    Ok(bytes)
+    })
+    .await
 }
 
-struct PlanarSink<'a, 'd> {
-    info: DecodeInfo,
-    y_w: usize,
-    c_w: usize,
-    y_pos: usize,
-    c_pos: usize,
-    dst: &'a mut PlanarYCbCrMut<'d>,
+/// Write `src` to the input FIFO with DMA.
+///
+/// Each transfer must end on an MCU boundary, and the next one must start
+/// with a fresh request (IDMAEN cleared and set again): the codec stops
+/// requesting input when a transfer ends inside an MCU, or when the channel
+/// moves on to the next linked-list item by itself.
+async fn write_input<T: Instance>(dma: &mut ChannelAndRequest<'_>, src: &[u32], mcu_words: usize) {
+    let chunk = 0xFFFF / 4 / mcu_words * mcu_words;
+    for c in src.chunks(chunk) {
+        let xfer = unsafe { dma.write(c, dir_ptr::<T>(), dma_options()) };
+        T::regs().jpeg_cr().modify(|w| w.set_idmaen(true));
+        xfer.await;
+        T::regs().jpeg_cr().modify(|w| w.set_idmaen(false));
+    }
 }
 
-impl<'a, 'd> PlanarSink<'a, 'd> {
-    fn push(&mut self, bytes: &[u8; 4]) {
-        // For grayscale the codec emits 8×8 = 64 bytes per MCU in raster order.
-        // For YCbCr 4:4:4 each MCU is Y(64) | Cb(64) | Cr(64).
-        // For 4:2:2 each MCU is Y(64*2) | Cb(64) | Cr(64), MCU is 16×8.
-        // For 4:2:0 each MCU is Y(64*4) | Cb(64) | Cr(64), MCU is 16×16.
-        //
-        // Simplification: for v1, store everything sequentially into the
-        // appropriate plane buffer based on a per-MCU counter. The exact
-        // raster-to-plane mapping per MCU geometry is more involved than we
-        // need for the encode/decode round-trip test — caller can re-shuffle.
-        match self.info.color_space {
-            ColorSpace::Grayscale => {
-                let n = (self.dst.y.len() - self.y_pos).min(4);
-                self.dst.y[self.y_pos..self.y_pos + n].copy_from_slice(&bytes[..n]);
-                self.y_pos += n;
+/// Move the codec output into `dst` with DMA until the end of conversion.
+/// Returns the number of words written, or [`Error::OutputTooSmall`] if the
+/// codec has more.
+///
+/// One linked-list transfer covers all of `dst`: the codec doesn't raise its
+/// request again for a transfer started after the previous one ended.
+async fn read_output<T: Instance>(dma: &mut ChannelAndRequest<'_>, dst: &mut [u32]) -> Result<usize, Error> {
+    let start = dst.as_ptr() as usize;
+    let mut chain = Chain::new();
+    chain.read::<T>(dma.request, dst)?;
+    let dar = dma.channel.destination_register();
+    let mut xfer = unsafe { dma.channel.linked_list(&chain.0, dma_options()) };
+    T::regs().jpeg_cr().modify(|w| w.set_odmaen(true));
+    let r = select(&mut xfer, wait_eoc_or_output::<T>(false)).await;
+    T::regs().jpeg_cr().modify(|w| w.set_odmaen(false));
+    match r {
+        Either::First(()) => {
+            drop(xfer);
+            // `dst` is full: fine if the codec ends without more output.
+            let sr = wait_eoc_or_output::<T>(true).await;
+            if sr.ofnef() {
+                Err(Error::OutputTooSmall)
+            } else {
+                Ok(dst.len())
             }
-            ColorSpace::YCbCr => {
-                let _ = self.y_w;
-                let _ = self.c_w;
-                // v1 limitation: chroma scatter not implemented — stuff bytes
-                // sequentially into Y first, then Cb, then Cr. The caller gets
-                // raw MCU-ordered output split by plane size.
-                let total = self.dst.y.len() + self.dst.cb.len() + self.dst.cr.len();
-                for &b in bytes {
-                    let pos = self.y_pos + self.c_pos * 2;
-                    if pos >= total {
-                        return;
-                    }
-                    if self.y_pos < self.dst.y.len() {
-                        self.dst.y[self.y_pos] = b;
-                        self.y_pos += 1;
-                    } else if self.c_pos < self.dst.cb.len() + self.dst.cr.len() {
-                        if self.c_pos < self.dst.cb.len() {
-                            self.dst.cb[self.c_pos] = b;
-                        } else {
-                            let cr_idx = self.c_pos - self.dst.cb.len();
-                            if cr_idx < self.dst.cr.len() {
-                                self.dst.cr[cr_idx] = b;
-                            }
-                        }
-                        self.c_pos += 1;
-                    }
-                }
-            }
+        }
+        Either::Second(_) => {
+            // The codec is done, but the DMA may still be busy with a burst,
+            // and the FIFO may hold less than a burst. With the requests
+            // stopped, let the DMA finish its burst, and read the rest with
+            // the CPU.
+            xfer.request_pause();
+            while xfer.is_running() {}
+            let done = (unsafe { dar.read_volatile() } as usize - start) / 4;
+            drop(xfer);
+            drain_output::<T>(dst, done)
         }
     }
 }
 
-// ===== Configuration helpers =====
+/// Linked-list items per transfer: up to 4 MB.
+const MAX_ITEMS: usize = 64;
 
-fn validate_encode_config(cfg: &EncodeConfig) -> Result<(), Error> {
-    if cfg.width == 0 || cfg.height == 0 {
+/// A DMA linked list reading the output FIFO, aligned so that it doesn't
+/// cross a 64 KB boundary.
+#[repr(C, align(2048))]
+struct Chain(Table<LinearItem, MAX_ITEMS>);
+
+impl Chain {
+    fn new() -> Self {
+        Self(Table::new([LinearItem::default(); MAX_ITEMS]))
+    }
+
+    /// Items reading the output FIFO into `dst`.
+    fn read<T: Instance>(&mut self, request: crate::dma::Request, dst: &mut [u32]) -> Result<(), Error> {
+        let burst: u8 = dma_options().burst_length.into();
+        let mut n = 0;
+        for c in dst.chunks_mut(CHUNK_WORDS) {
+            let mut item = unsafe { LinearItem::new_read(request, dor_ptr::<T>(), c, ItemConfig::default()) };
+            let tr1 = &mut item.item.tr1;
+            tr1.set_sbl_1(burst);
+            tr1.set_dbl_1(burst);
+            #[cfg(stm32n6)]
+            {
+                tr1.set_ssec(true);
+                tr1.set_dsec(true);
+            }
+            *self.0.items.get_mut(n).ok_or(Error::Unsupported)? = item;
+            n += 1;
+        }
+        for i in 1..n {
+            self.0.link_indices(i - 1, i);
+        }
+        Ok(())
+    }
+}
+
+/// Read what is left in the output FIFO after the end of conversion.
+fn drain_output<T: Instance>(dst: &mut [u32], mut done: usize) -> Result<usize, Error> {
+    let regs = T::regs();
+    while regs.jpeg_sr().read().ofnef() {
+        let slot = dst.get_mut(done).ok_or(Error::OutputTooSmall)?;
+        *slot = regs.jpeg_dor().read().dataout();
+        done += 1;
+    }
+    Ok(done)
+}
+
+/// Feed and drain the codec FIFOs with the CPU until the end of conversion.
+fn run_blocking<T: Instance>(mut input: impl FnMut() -> Option<u32>, dst: &mut [u32]) -> Result<usize, Error> {
+    let regs = T::regs();
+    let mut pending = input();
+    let mut done = 0;
+    loop {
+        let sr = regs.jpeg_sr().read();
+        if let Some(word) = pending
+            && sr.ifnff()
+        {
+            regs.jpeg_dir().write(|w| w.set_datain(word));
+            pending = input();
+        }
+        if sr.ofnef() {
+            let slot = dst.get_mut(done).ok_or(Error::OutputTooSmall)?;
+            *slot = regs.jpeg_dor().read().dataout();
+            done += 1;
+        } else if sr.eocf() {
+            return drain_output::<T>(dst, done);
+        }
+    }
+}
+
+fn validate_encode(src: &[u8], cfg: &EncodeConfig) -> Result<(), Error> {
+    if cfg.width == 0 || cfg.height == 0 || !(1..=100).contains(&cfg.quality) {
         return Err(Error::InvalidConfig);
     }
-    if cfg.quality < 1 || cfg.quality > 100 {
-        return Err(Error::InvalidConfig);
-    }
-    let (mcu_w, mcu_h) = mcu_size(cfg);
-    if cfg.width as usize % mcu_w != 0 || cfg.height as usize % mcu_h != 0 {
+    if src.len() != cfg.image().mcu_buffer_len() || !(src.as_ptr() as usize).is_multiple_of(4) {
         return Err(Error::InvalidConfig);
     }
     Ok(())
 }
 
-fn mcu_size(cfg: &EncodeConfig) -> (usize, usize) {
-    match (cfg.color_space, cfg.subsampling) {
-        (ColorSpace::Grayscale, _) => (8, 8),
-        (ColorSpace::YCbCr, ChromaSubsampling::S444) => (8, 8),
-        (ColorSpace::YCbCr, ChromaSubsampling::S422) => (16, 8),
-        (ColorSpace::YCbCr, ChromaSubsampling::S420) => (16, 16),
+/// The word-aligned room for the entropy-coded data after a `header_len` byte
+/// header, leaving 2 bytes for EOI, in multiples of `multiple` words.
+fn payload_words(dst: &mut [u8], header_len: usize, multiple: usize) -> Result<(usize, &mut [u32]), Error> {
+    let at = header_len + (dst.as_ptr() as usize + header_len).wrapping_neg() % 4;
+    let room = dst.len().saturating_sub(at + 2) / 4 / multiple * multiple;
+    if room == 0 {
+        return Err(Error::OutputTooSmall);
     }
+    Ok((at, words_mut(&mut dst[at..at + room * 4])))
 }
 
-fn mcu_count(cfg: &EncodeConfig) -> u32 {
-    let (w, h) = mcu_size(cfg);
-    ((cfg.width as usize / w) * (cfg.height as usize / h)) as u32
+/// Move the payload behind the header and append EOI. Returns the JPEG length.
+fn finish_encode(dst: &mut [u8], header_len: usize, payload_at: usize, payload_len: usize) -> usize {
+    dst.copy_within(payload_at..payload_at + payload_len, header_len);
+    let end = header_len + payload_len;
+    dst[end..end + 2].copy_from_slice(&[0xFF, 0xD9]);
+    end + 2
 }
 
-fn mcu_ordered_input_size(cfg: &EncodeConfig) -> usize {
-    let n = mcu_count(cfg) as usize;
-    match (cfg.color_space, cfg.subsampling) {
-        (ColorSpace::Grayscale, _) => n * 64,
-        (ColorSpace::YCbCr, ChromaSubsampling::S444) => n * 64 * 3,
-        (ColorSpace::YCbCr, ChromaSubsampling::S422) => n * 64 * 4,
-        (ColorSpace::YCbCr, ChromaSubsampling::S420) => n * 64 * 6,
+fn decode_dst<'a>(dst: &'a mut [u8], info: &ImageInfo) -> Result<&'a mut [u32], Error> {
+    if !(dst.as_ptr() as usize).is_multiple_of(4) {
+        return Err(Error::InvalidConfig);
     }
+    let dst = dst.get_mut(..info.mcu_buffer_len()).ok_or(Error::OutputTooSmall)?;
+    Ok(words_mut(dst))
 }
 
-fn ycbcr_plane_dims(cfg: &EncodeConfig) -> (usize, usize, usize) {
-    ycbcr_plane_dims_for(cfg.width, cfg.height, cfg.subsampling)
-}
-
-fn ycbcr_plane_dims_for(width: u16, height: u16, sub: ChromaSubsampling) -> (usize, usize, usize) {
-    let w = width as usize;
-    let h = height as usize;
-    match sub {
-        ChromaSubsampling::S444 => (w * h, w, h),
-        ChromaSubsampling::S422 => (w * h, w / 2, h),
-        ChromaSubsampling::S420 => (w * h, w / 2, h / 2),
+/// Check that the codec produced the whole image the header describes.
+fn check_decoded(info: &ImageInfo, words: usize) -> Result<ImageInfo, Error> {
+    if words * 4 != info.mcu_buffer_len() {
+        return Err(Error::InputTruncated);
     }
+    Ok(*info)
 }
 
 fn configure_encode<T: Instance>(cfg: &EncodeConfig) {
+    stop_codec::<T>();
     let regs = T::regs();
-    let nmcu = mcu_count(cfg).saturating_sub(1);
+    let info = cfg.image();
+    let nmcu = (info.mcus_x() * info.mcus_y() - 1) as u32;
 
     let (nf, ns, colspace) = match cfg.color_space {
         ColorSpace::Grayscale => (0u8, 0u8, 0u8),
@@ -984,16 +841,12 @@ fn configure_encode<T: Instance>(cfg: &EncodeConfig) {
     regs.jpeg_confr2().write(|w| w.set_nmcu(nmcu));
     regs.jpeg_confr3().write(|w| w.set_xsize(cfg.width));
 
-    // CONFR4 = component 0 (Y / Gray)
-    let (hsf_y, vsf_y, nb_y) = match (cfg.color_space, cfg.subsampling) {
-        (ColorSpace::Grayscale, _) | (ColorSpace::YCbCr, ChromaSubsampling::S444) => (1u8, 1u8, 0u8),
-        (ColorSpace::YCbCr, ChromaSubsampling::S422) => (2, 1, 1),
-        (ColorSpace::YCbCr, ChromaSubsampling::S420) => (2, 2, 3),
-    };
+    // CONFR4 = component 0 (Y / Gray): HSF×VSF blocks, NB = blocks - 1.
+    let (h, v) = info.luma_blocks();
     regs.jpeg_confrx(0).write(|w| {
-        w.set_hsf(hsf_y);
-        w.set_vsf(vsf_y);
-        w.set_nb(nb_y);
+        w.set_hsf(h as u8);
+        w.set_vsf(v as u8);
+        w.set_nb((h * v - 1) as u8);
         w.set_qt(0);
         w.set_ha(false);
         w.set_hd(false);
@@ -1001,24 +854,16 @@ fn configure_encode<T: Instance>(cfg: &EncodeConfig) {
 
     if matches!(cfg.color_space, ColorSpace::YCbCr) {
         // CONFR5/6 = chroma components, share quant table 1, Huffman tables 1.
-        for confr_set in [|w: &mut pac::jpeg::regs::JpegConfrx| {
-            w.set_hsf(1);
-            w.set_vsf(1);
-            w.set_nb(0);
-            w.set_qt(1);
-            w.set_ha(true);
-            w.set_hd(true);
-        }] {
-            regs.jpeg_confrx(1).write(confr_set);
+        for n in 1..3 {
+            regs.jpeg_confrx(n).write(|w| {
+                w.set_hsf(1);
+                w.set_vsf(1);
+                w.set_nb(0);
+                w.set_qt(1);
+                w.set_ha(true);
+                w.set_hd(true);
+            });
         }
-        regs.jpeg_confrx(2).write(|w| {
-            w.set_hsf(1);
-            w.set_vsf(1);
-            w.set_nb(0);
-            w.set_qt(1);
-            w.set_ha(true);
-            w.set_hd(true);
-        });
     }
 
     // Quantization tables.
@@ -1028,36 +873,205 @@ fn configure_encode<T: Instance>(cfg: &EncodeConfig) {
     }
 }
 
-fn read_decode_info<T: Instance>() -> Result<DecodeInfo, Error> {
-    let regs = T::regs();
-    let confr1 = regs.jpeg_confr1().read();
-    let nf = confr1.nf();
-    let color_space = match nf {
-        0 => ColorSpace::Grayscale,
-        2 => ColorSpace::YCbCr,
+/// The start of the stream the codec reads, as words: the header segments the
+/// codec uses, the standard Huffman tables if the stream has none, and a
+/// comment segment as padding, so that the rest of the stream continues at a
+/// word-aligned byte of `src`.
+struct Stage {
+    words: [u32; STAGE_WORDS],
+    /// Words used.
+    len: usize,
+    /// Where the stream continues in `src`: word-aligned, or the end of `src`.
+    src_at: usize,
+}
+
+impl Stage {
+    fn push(&mut self, packer: &mut Packer, bytes: &[u8]) -> Result<(), Error> {
+        for &b in bytes {
+            if let Some(w) = packer.push(b) {
+                self.push_word(w)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn push_word(&mut self, w: u32) -> Result<(), Error> {
+        *self.words.get_mut(self.len).ok_or(Error::Unsupported)? = w;
+        self.len += 1;
+        Ok(())
+    }
+}
+
+fn stage_header(src: &[u8], header: &Header) -> Result<Stage, Error> {
+    let mut stage = Stage {
+        words: [0; STAGE_WORDS],
+        len: 0,
+        src_at: 0,
+    };
+    let mut packer = Packer::default();
+    stage.push(&mut packer, &[0xFF, 0xD8])?;
+
+    // Keep the tables, the frame header and the restart interval, drop the
+    // application and comment segments. `parse_header` checked the structure.
+    let mut i = 2;
+    while i < header.sos_at {
+        let code = src[i + 1];
+        match code {
+            0xFF => i += 1,
+            0x01 | 0xD0..=0xD7 => i += 2,
+            _ => {
+                let end = i + 2 + u16::from_be_bytes([src[i + 2], src[i + 3]]) as usize;
+                if matches!(code, 0xC0 | 0xC1 | 0xC4 | 0xDB | 0xDD) {
+                    stage.push(&mut packer, &src[i..end])?;
+                }
+                i = end;
+            }
+        }
+    }
+    if !header.has_dht {
+        stage.push(&mut packer, &default_dht())?;
+    }
+
+    let addr = src.as_ptr() as usize;
+    let src_at = (header.sos_at + (addr + header.sos_at).wrapping_neg() % 4).min(src.len());
+    // Pad with a comment segment of 5 to 8 bytes: the codec hangs on 0xFF
+    // fill bytes before SOS, and on an empty comment.
+    let staged = stage.len * 4 + packer.len as usize + (src_at - header.sos_at);
+    let pad = (staged + 5).wrapping_neg() % 4 + 5;
+    stage.push(&mut packer, &[0xFF, 0xFE, 0, pad as u8 - 2])?;
+    stage.push(&mut packer, &[0; 4][..pad - 4])?;
+    stage.push(&mut packer, &src[header.sos_at..src_at])?;
+    if let Some(w) = packer.flush() {
+        // All of `src` is staged.
+        stage.push_word(w)?;
+    }
+    stage.src_at = src_at;
+    Ok(stage)
+}
+
+/// The last bytes of the stream, then an EOI marker: it ends a truncated
+/// stream, and the codec ignores anything after the end of a complete one.
+fn tail_words(tail: &[u8]) -> impl Iterator<Item = u32> + '_ {
+    let mut bytes = tail.iter().copied().chain([0xFF, 0xD9]);
+    core::iter::from_fn(move || {
+        let mut packer = Packer::default();
+        for b in bytes.by_ref() {
+            if let Some(w) = packer.push(b) {
+                return Some(w);
+            }
+        }
+        packer.flush()
+    })
+}
+
+// ===== Header parsing =====
+
+struct Header {
+    info: ImageInfo,
+    /// Index of the `0xFF` that starts the SOS marker.
+    sos_at: usize,
+    /// Whether a DHT segment precedes SOS.
+    has_dht: bool,
+}
+
+/// Walk the marker segments up to SOS.
+fn parse_header(src: &[u8]) -> Result<Header, Error> {
+    if src.len() < 2 {
+        return Err(Error::InputTruncated);
+    }
+    if src[..2] != [0xFF, 0xD8] {
+        return Err(Error::InvalidData);
+    }
+    let mut i = 2;
+    let mut info = None;
+    let mut has_dht = false;
+    loop {
+        // A marker: 0xFF, optional 0xFF fill bytes, then the code.
+        match src.get(i) {
+            None => return Err(Error::InputTruncated),
+            Some(0xFF) => {}
+            Some(_) => return Err(Error::InvalidData),
+        }
+        while src.get(i) == Some(&0xFF) {
+            i += 1;
+        }
+        let at = i - 1;
+        let code = *src.get(i).ok_or(Error::InputTruncated)?;
+        i += 1;
+        match code {
+            0x01 | 0xD0..=0xD7 => continue,
+            0x00 | 0xD8 | 0xD9 => return Err(Error::InvalidData),
+            _ => {}
+        }
+        let len = match src.get(i..i + 2) {
+            Some(b) => u16::from_be_bytes([b[0], b[1]]) as usize,
+            None => return Err(Error::InputTruncated),
+        };
+        if len < 2 {
+            return Err(Error::InvalidData);
+        }
+        let segment = src.get(i + 2..i + len).ok_or(Error::InputTruncated)?;
+        match code {
+            0xC0 | 0xC1 => info = Some(parse_sof(segment)?),
+            0xC2 | 0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => return Err(Error::Unsupported),
+            0xC4 => has_dht = true,
+            0xDA => {
+                return Ok(Header {
+                    info: info.ok_or(Error::InvalidData)?,
+                    sos_at: at,
+                    has_dht,
+                });
+            }
+            _ => {}
+        }
+        i += len;
+    }
+}
+
+fn parse_sof(s: &[u8]) -> Result<ImageInfo, Error> {
+    if s.len() < 6 {
+        return Err(Error::InvalidData);
+    }
+    let precision = s[0];
+    let height = u16::from_be_bytes([s[1], s[2]]);
+    let width = u16::from_be_bytes([s[3], s[4]]);
+    let components = s[5] as usize;
+    let c = s.get(6..6 + 3 * components).ok_or(Error::InvalidData)?;
+    if precision != 8 || height == 0 || width == 0 {
+        return Err(Error::Unsupported);
+    }
+    let (color_space, subsampling) = match components {
+        1 => (ColorSpace::Grayscale, ChromaSubsampling::S444),
+        3 if c[4] == 0x11 && c[7] == 0x11 => (
+            ColorSpace::YCbCr,
+            match c[1] {
+                0x11 => ChromaSubsampling::S444,
+                0x21 => ChromaSubsampling::S422,
+                0x22 => ChromaSubsampling::S420,
+                _ => return Err(Error::Unsupported),
+            },
+        ),
         _ => return Err(Error::Unsupported),
     };
-    let height = confr1.ysize();
-    let width = regs.jpeg_confr3().read().xsize();
-
-    // Determine subsampling from CONFR4 sampling factors.
-    let confr4 = regs.jpeg_confrx(0).read();
-    let subsampling = match (confr4.hsf(), confr4.vsf()) {
-        (1, 1) => ChromaSubsampling::S444,
-        (2, 1) => ChromaSubsampling::S422,
-        (2, 2) => ChromaSubsampling::S420,
-        _ => return Err(Error::Unsupported),
-    };
-
-    Ok(DecodeInfo {
+    Ok(ImageInfo {
         width,
         height,
         color_space,
         subsampling,
-        y_bytes: 0,
-        cb_bytes: 0,
-        cr_bytes: 0,
     })
+}
+
+/// The standard Annex K Huffman tables as DHT segments, for streams that
+/// leave them out.
+fn default_dht() -> [u8; DEFAULT_DHT_LEN] {
+    let mut buf = [0; DEFAULT_DHT_LEN];
+    let mut w = Writer::new(&mut buf);
+    let _ = emit_dht(&mut w, 0x00, &DC_LUM_BITS, &DC_LUM_HUFFVAL);
+    let _ = emit_dht(&mut w, 0x10, &AC_LUM_BITS, &AC_LUM_HUFFVAL);
+    let _ = emit_dht(&mut w, 0x01, &DC_CHROM_BITS, &DC_CHROM_HUFFVAL);
+    let _ = emit_dht(&mut w, 0x11, &AC_CHROM_BITS, &AC_CHROM_HUFFVAL);
+    debug_assert!(w.pos == DEFAULT_DHT_LEN);
+    buf
 }
 
 // ===== Quantization tables =====
@@ -1406,53 +1420,91 @@ impl<'a> Writer<'a> {
     }
 }
 
-// ===== Planar → MCU shuffle =====
+// ===== MCU ↔ planar =====
 
-fn planar_to_mcu(planes: &PlanarYCbCr, cfg: &EncodeConfig, scratch: &mut [u8]) {
-    let (mcu_w, mcu_h) = mcu_size(cfg);
-    let w = cfg.width as usize;
-    let h = cfg.height as usize;
-    let (cw, ch) = match cfg.subsampling {
-        ChromaSubsampling::S444 => (w, h),
-        ChromaSubsampling::S422 => (w / 2, h),
-        ChromaSubsampling::S420 => (w / 2, h / 2),
-    };
-    let _ = ch;
-    let mcus_x = w / mcu_w;
-    let mcus_y = h / mcu_h;
-    let mut out = 0usize;
+fn check_planes(info: &ImageInfo, y: usize, cb: usize, cr: usize) -> Result<(), Error> {
+    let (cw, ch) = info.chroma_size();
+    if y < info.width as usize * info.height as usize || cb < cw * ch || cr < cw * ch {
+        return Err(Error::InvalidConfig);
+    }
+    Ok(())
+}
 
-    for my in 0..mcus_y {
-        for mx in 0..mcus_x {
-            // Luma block(s).
-            match cfg.subsampling {
-                ChromaSubsampling::S444 => {
-                    copy_block(planes.y, w, mx * 8, my * 8, scratch, &mut out);
-                }
-                ChromaSubsampling::S422 => {
-                    copy_block(planes.y, w, mx * 16, my * 8, scratch, &mut out);
-                    copy_block(planes.y, w, mx * 16 + 8, my * 8, scratch, &mut out);
-                }
-                ChromaSubsampling::S420 => {
-                    copy_block(planes.y, w, mx * 16, my * 16, scratch, &mut out);
-                    copy_block(planes.y, w, mx * 16 + 8, my * 16, scratch, &mut out);
-                    copy_block(planes.y, w, mx * 16, my * 16 + 8, scratch, &mut out);
-                    copy_block(planes.y, w, mx * 16 + 8, my * 16 + 8, scratch, &mut out);
+/// Visit the 8×8 blocks of an MCU-ordered image in order. Calls
+/// `f(component, x, y)` with the block's position in its plane, where
+/// component 0 is Y (or gray), 1 Cb and 2 Cr.
+fn for_each_block(info: &ImageInfo, mut f: impl FnMut(usize, usize, usize)) {
+    let (h, v) = info.luma_blocks();
+    let chroma = matches!(info.color_space, ColorSpace::YCbCr);
+    for my in 0..info.mcus_y() {
+        for mx in 0..info.mcus_x() {
+            for by in 0..v {
+                for bx in 0..h {
+                    f(0, (mx * h + bx) * 8, (my * v + by) * 8);
                 }
             }
-            // Cb / Cr blocks.
-            copy_block(planes.cb, cw, mx * 8, my * 8, scratch, &mut out);
-            copy_block(planes.cr, cw, mx * 8, my * 8, scratch, &mut out);
+            if chroma {
+                f(1, mx * 8, my * 8);
+                f(2, mx * 8, my * 8);
+            }
         }
     }
 }
 
-fn copy_block(plane: &[u8], stride: usize, x0: usize, y0: usize, dst: &mut [u8], pos: &mut usize) {
-    for row in 0..8 {
-        let src_off = (y0 + row) * stride + x0;
-        dst[*pos..*pos + 8].copy_from_slice(&plane[src_off..src_off + 8]);
-        *pos += 8;
-    }
+/// Convert MCU-ordered pixels, as [`Jpeg::decode`] outputs, to planar Y/Cb/Cr.
+///
+/// The planes are cropped to the image (and chroma) size; for grayscale `cb`
+/// and `cr` are unused and may be empty.
+pub fn mcu_to_planar(info: &ImageInfo, mcu: &[u8], dst: PlanarYCbCrMut<'_>) -> Result<(), Error> {
+    check_planes(info, dst.y.len(), dst.cb.len(), dst.cr.len())?;
+    let mcu = mcu.get(..info.mcu_buffer_len()).ok_or(Error::InvalidConfig)?;
+    let (cw, ch) = info.chroma_size();
+    let (w, h) = (info.width as usize, info.height as usize);
+    let mut blocks = mcu.as_chunks::<64>().0.iter();
+    let mut planes = [dst.y, dst.cb, dst.cr];
+    for_each_block(info, |c, x0, y0| {
+        let block = blocks.next().unwrap();
+        let (pw, ph) = if c == 0 { (w, h) } else { (cw, ch) };
+        if x0 >= pw || y0 >= ph {
+            return;
+        }
+        let n = (pw - x0).min(8);
+        for r in 0..(ph - y0).min(8) {
+            let at = (y0 + r) * pw + x0;
+            planes[c][at..at + n].copy_from_slice(&block[r * 8..r * 8 + n]);
+        }
+    });
+    Ok(())
+}
+
+/// Convert planar Y/Cb/Cr to MCU-ordered pixels, as [`Jpeg::encode`] takes.
+///
+/// MCUs that reach past the image edge are padded by repeating the last row
+/// and column. For grayscale `cb` and `cr` are unused and may be empty.
+pub fn planar_to_mcu(info: &ImageInfo, src: PlanarYCbCr<'_>, mcu: &mut [u8]) -> Result<(), Error> {
+    check_planes(info, src.y.len(), src.cb.len(), src.cr.len())?;
+    let mcu = mcu.get_mut(..info.mcu_buffer_len()).ok_or(Error::InvalidConfig)?;
+    let (cw, ch) = info.chroma_size();
+    let (w, h) = (info.width as usize, info.height as usize);
+    let mut blocks = mcu.as_chunks_mut::<64>().0.iter_mut();
+    let planes = [src.y, src.cb, src.cr];
+    for_each_block(info, |c, x0, y0| {
+        let block = blocks.next().unwrap();
+        let (pw, ph) = if c == 0 { (w, h) } else { (cw, ch) };
+        let plane = planes[c];
+        for r in 0..8 {
+            let row = &plane[(y0 + r).min(ph - 1) * pw..][..pw];
+            let out = &mut block[r * 8..r * 8 + 8];
+            if x0 + 8 <= pw {
+                out.copy_from_slice(&row[x0..x0 + 8]);
+            } else {
+                for (i, px) in out.iter_mut().enumerate() {
+                    *px = row[(x0 + i).min(pw - 1)];
+                }
+            }
+        }
+    });
+    Ok(())
 }
 
 // ===== Trait + macro plumbing =====
