@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 <!-- next-header -->
 ## Unreleased - ReleaseDate
 
+- CDC-NCM device: the NTB buffers moved into `State`, so `read_packet()` and `write_packet()` no longer zero 2 KB on the stack per packet. `write_packet()` sends the NTB as one transfer, not a packet at a time, which a driver with DMA moves in one go.
 - Breaking: remove `host::HostClass`, `host::ClassError`, `host::descriptor::{ClassCode, ClassMatch}`, `ConfigurationDescriptorChain::{find_interface, find_interfaces}` and the host class matchers (`CdcAcmMatcher`, `HidMatcher`, ...). Open host drivers with their own constructors, such as `CdcAcmHost::new()` or `find_cdc_acm()` followed by `CdcAcmHost::new_with_info()`.
 - Breaking: add `PixelFormat::Uncompressed` to the UVC class, for uncompressed formats without a variant of their own. `PixelFormat` and `fourcc_guid()` moved to `class::uvc`, and are still available from `class::uvc::device`.
 - Add the definitions shared by the UVC device and host drivers to `class::uvc`: class constants and control selectors, `StreamControl` and `interval_for_fps()`.

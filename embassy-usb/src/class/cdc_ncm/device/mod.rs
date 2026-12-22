@@ -158,9 +158,6 @@ struct NtbParametersDir {
     max_datagram_count: u16,
 }
 
-/// Largest bulk IN packet the class can send, the size of its packet buffer.
-const ABS_MAX_PACKET_SIZE: usize = 512;
-
 /// Configuration for [`CdcNcmClass`].
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -189,6 +186,9 @@ impl Config {
 pub struct State<'a> {
     control: MaybeUninit<Control<'a>>,
     shared: ControlShared,
+    /// The NTB the receiver reads, and the one the sender builds.
+    rx_ntb: [u8; NTB_MAX_SIZE],
+    tx_ntb: [u8; NTB_MAX_SIZE],
 }
 
 impl<'a> Default for State<'a> {
@@ -203,6 +203,8 @@ impl<'a> State<'a> {
         Self {
             control: MaybeUninit::uninit(),
             shared: ControlShared::default(),
+            rx_ntb: [0; NTB_MAX_SIZE],
+            tx_ntb: [0; NTB_MAX_SIZE],
         }
     }
 }
@@ -338,6 +340,9 @@ pub struct CdcNcmClass<'d, D: Driver<'d>> {
     read_ep: D::EndpointOut,
     write_ep: D::EndpointIn,
 
+    rx_ntb: &'d mut [u8; NTB_MAX_SIZE],
+    tx_ntb: &'d mut [u8; NTB_MAX_SIZE],
+
     _control: &'d ControlShared,
 }
 
@@ -410,16 +415,19 @@ impl<'d, D: Driver<'d>> CdcNcmClass<'d, D> {
         let mut alt = iface.alt_setting(USB_CLASS_CDC_DATA, 0x00, CDC_PROTOCOL_NTB, None);
         let read_ep = alt.endpoint_bulk_out(None, out_endpoint_options);
         let write_ep = alt.endpoint_bulk_in(None, in_endpoint_options);
-        assert!(
-            usize::from(write_ep.info().max_packet_size) <= ABS_MAX_PACKET_SIZE,
-            "CDC-NCM supports bulk packets of up to 512 bytes"
-        );
 
         drop(func);
 
-        let control = state.control.write(Control {
+        let State {
+            control,
+            shared,
+            rx_ntb,
+            tx_ntb,
+        } = state;
+        let shared = &*shared;
+        let control = control.write(Control {
             mac_addr_string,
-            shared: &state.shared,
+            shared,
             mac_addr_str: [0; 12],
             comm_if,
             data_if,
@@ -431,7 +439,9 @@ impl<'d, D: Driver<'d>> CdcNcmClass<'d, D> {
             comm_ep,
             read_ep,
             write_ep,
-            _control: &state.shared,
+            rx_ntb,
+            tx_ntb,
+            _control: shared,
         }
     }
 
@@ -442,12 +452,14 @@ impl<'d, D: Driver<'d>> CdcNcmClass<'d, D> {
         (
             Sender {
                 write_ep: self.write_ep,
+                ntb: self.tx_ntb,
                 seq: 0,
             },
             Receiver {
                 comm_if: self.comm_if,
                 comm_ep: self.comm_ep,
                 read_ep: self.read_ep,
+                ntb: self.rx_ntb,
             },
         )
     }
@@ -458,6 +470,7 @@ impl<'d, D: Driver<'d>> CdcNcmClass<'d, D> {
 /// You can obtain a `Sender` with [`CdcNcmClass::split`]
 pub struct Sender<'d, D: Driver<'d>> {
     write_ep: D::EndpointIn,
+    ntb: &'d mut [u8; NTB_MAX_SIZE],
     seq: u16,
 }
 
@@ -487,30 +500,15 @@ impl<'d, D: Driver<'d>> Sender<'d, D> {
             ndp_term2: 0x00,
         };
 
-        // A high-speed device's packets are smaller while it runs at full speed.
-        let max_packet_size = usize::from(self.write_ep.info().max_packet_size);
-
-        // Build first packet on a buffer, send next packets straight from `data`.
-        let mut buf = [0; ABS_MAX_PACKET_SIZE];
-        buf[..OUT_HEADER_LEN].copy_from_slice(&header.to_le_bytes());
-
-        if OUT_HEADER_LEN + data.len() < max_packet_size {
-            // First packet is not full, just send it.
-            // No need to send ZLP because it's short for sure.
-            buf[OUT_HEADER_LEN..][..data.len()].copy_from_slice(data);
-            self.write_ep
-                .write_transfer(&buf[..OUT_HEADER_LEN + data.len()], false)
-                .await?;
-        } else {
-            let (d1, d2) = data.split_at(max_packet_size - OUT_HEADER_LEN);
-
-            buf[OUT_HEADER_LEN..max_packet_size].copy_from_slice(d1);
-            self.write_ep.write_transfer(&buf[..max_packet_size], false).await?;
-
-            self.write_ep.write_transfer(d2, true).await?;
-        }
-
-        Ok(())
+        // Send the NTB as one transfer: the driver can then move it in one go, and it ends with a
+        // short packet or a ZLP.
+        let len = OUT_HEADER_LEN + data.len();
+        let Some(ntb) = self.ntb.get_mut(..len) else {
+            return Err(EndpointError::BufferOverflow);
+        };
+        ntb[..OUT_HEADER_LEN].copy_from_slice(&header.to_le_bytes());
+        ntb[OUT_HEADER_LEN..].copy_from_slice(data);
+        self.write_ep.write_transfer(ntb, true).await
     }
 }
 
@@ -521,6 +519,7 @@ pub struct Receiver<'d, D: Driver<'d>> {
     comm_if: InterfaceNumber,
     comm_ep: D::EndpointIn,
     read_ep: D::EndpointOut,
+    ntb: &'d mut [u8; NTB_MAX_SIZE],
 }
 
 impl<'d, D: Driver<'d>> Receiver<'d, D> {
@@ -531,10 +530,9 @@ impl<'d, D: Driver<'d>> Receiver<'d, D> {
         // Retry loop
         loop {
             // read NTB
-            let mut ntb = [0u8; NTB_MAX_SIZE];
-            let pos = self.read_ep.read_transfer(&mut ntb).await?;
+            let pos = self.read_ep.read_transfer(&mut self.ntb[..]).await?;
 
-            let ntb = &ntb[..pos];
+            let ntb = &self.ntb[..pos];
 
             // Process NTB header (NTH)
             let Some(nth) = ntb.get(..12) else {
@@ -637,11 +635,14 @@ mod tests {
     fn network_connection_names_the_communication_interface() {
         // Communication interface 2 (its data interface would be 3), as in a composite device.
         let state = TestIo::default();
+        let (mut rx_ntb, mut tx_ntb) = ([0; NTB_MAX_SIZE], [0; NTB_MAX_SIZE]);
         let (_, mut receiver) = CdcNcmClass::<TestDriver> {
             comm_if: InterfaceNumber(2),
             comm_ep: TestEndpoint::new(&state, 0x81, EndpointType::Interrupt, 16),
             read_ep: TestEndpoint::new(&state, 0x02, EndpointType::Bulk, 64),
             write_ep: TestEndpoint::new(&state, 0x82, EndpointType::Bulk, 64),
+            rx_ntb: &mut rx_ntb,
+            tx_ntb: &mut tx_ntb,
             _control: &ControlShared { mac_addr: [0; 6] },
         }
         .split();
@@ -715,16 +716,52 @@ mod tests {
         ]);
     }
 
+    #[test]
+    fn write_packet_sends_the_ntb_as_one_transfer() {
+        let state = TestIo::default();
+        let mut ntb = [0; NTB_MAX_SIZE];
+        let mut sender = Sender::<TestDriver> {
+            write_ep: TestEndpoint::new(&state, 0x82, EndpointType::Bulk, 64),
+            ntb: &mut ntb,
+            seq: 7,
+        };
+        let data: [u8; 100] = core::array::from_fn(|i| i as u8);
+        block_on(sender.write_packet(&data)).unwrap();
+        let writes = state.writes(0x82);
+        assert_eq!(writes.len(), 1);
+        let (bytes, needs_zlp) = &writes[0];
+        assert!(*needs_zlp);
+        assert_eq!(bytes.len(), 28 + 100);
+        assert_eq!(&bytes[6..8], &7u16.to_le_bytes()); // wSequence
+        assert_eq!(&bytes[28..], &data);
+    }
+
+    #[test]
+    fn write_packet_refuses_a_datagram_longer_than_the_ntb() {
+        let state = TestIo::default();
+        let mut ntb = [0; NTB_MAX_SIZE];
+        let mut sender = Sender::<TestDriver> {
+            write_ep: TestEndpoint::new(&state, 0x82, EndpointType::Bulk, 64),
+            ntb: &mut ntb,
+            seq: 0,
+        };
+        let data = [0; NTB_MAX_SIZE];
+        assert_eq!(block_on(sender.write_packet(&data)), Err(EndpointError::BufferOverflow));
+        assert!(state.writes(0x82).is_empty());
+    }
+
     /// `read_packet` into `buf`, the host sending one NTB per datagram length.
     fn receive<const N: usize>(datagram_lens: [usize; N], buf: &mut [u8]) -> Result<usize, EndpointError> {
         let state = TestIo::default();
         for (ntb, len) in datagram_lens.map(ntb) {
             state.push_read(0x02, &ntb[..len]);
         }
+        let mut ntb = [0; NTB_MAX_SIZE];
         let mut receiver = Receiver::<TestDriver> {
             comm_if: InterfaceNumber(0),
             comm_ep: TestEndpoint::new(&state, 0x81, EndpointType::Interrupt, 16),
             read_ep: TestEndpoint::new(&state, 0x02, EndpointType::Bulk, 64),
+            ntb: &mut ntb,
         };
         block_on(receiver.read_packet(buf))
     }
