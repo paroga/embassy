@@ -55,6 +55,11 @@ pub(crate) fn clean_invalidate<T>(buf: *const [T]) {
     }
 }
 
+/// [`clean_invalidate`] of the `len` values at `ptr`.
+pub(crate) fn clean_invalidate_raw_parts<T>(ptr: *const T, len: usize) {
+    clean_invalidate(core::ptr::slice_from_raw_parts(ptr, len));
+}
+
 /// Drop `buf` from the cache after a DMA wrote it, so the CPU reads what it wrote (the core may
 /// have fetched the lines again meanwhile).
 ///

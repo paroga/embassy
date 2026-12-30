@@ -1253,6 +1253,29 @@ pub struct LinkedListTransfer<'a> {
 }
 
 impl<'a> LinkedListTransfer<'a> {
+    /// Whether the channel has written all it has read. Pausing it earlier leaves the rest in its
+    /// FIFO, though [`get_remaining_transfers`](Self::get_remaining_transfers) has it as transferred.
+    #[allow(dead_code)]
+    pub(crate) fn fifo_empty(&self) -> bool {
+        let info = self.channel.info();
+        info.dma.ch(info.num).sr().read().fifol() == 0
+    }
+
+    /// Whether the channel is paused, not done.
+    #[allow(dead_code)]
+    pub(crate) fn is_paused(&self) -> bool {
+        let info = self.channel.info();
+        info.dma.ch(info.num).sr().read().suspf()
+    }
+
+    /// Resume the paused transfer, for [`is_running`](Self::is_running) to be true again.
+    #[allow(dead_code)]
+    pub(crate) fn resume_paused(&mut self) {
+        let info = self.channel.info();
+        info.dma.ch(info.num).fcr().write(|w| w.set_suspf(true));
+        self.channel.request_resume();
+    }
+
     /// Request the transfer to pause, keeping the existing configuration for this channel.
     ///
     /// To resume the transfer, call [`request_resume`](Self::request_resume) again.
@@ -1376,14 +1399,6 @@ pub struct Transfer<'a> {
 }
 
 impl<'a> Transfer<'a> {
-    /// Whether the channel has written all it has read. Pausing it earlier leaves the rest in its
-    /// FIFO, though [`get_remaining_transfers`](Self::get_remaining_transfers) has it as transferred.
-    #[allow(dead_code)]
-    pub(crate) fn fifo_empty(&self) -> bool {
-        let info = self.channel.info();
-        info.dma.ch(info.num).sr().read().fifol() == 0
-    }
-
     /// Request the transfer to pause, keeping the existing configuration for this channel.
     /// To restart the transfer, call [`start`](Self::start) again.
     ///

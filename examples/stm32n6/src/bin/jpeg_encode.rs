@@ -33,9 +33,8 @@ async fn main(_spawner: Spawner) -> ! {
     config.rcc.supply_config = embassy_stm32::rcc::SupplyConfig::External;
     let p = embassy_stm32::init(config);
 
-    // Build an MCU-ordered grayscale source: 64×64 image is 8×8 = 64 MCUs of
-    // 8×8 pixels each. For grayscale the buffer layout is identical to a
-    // raster image (each MCU's pixels happen to land at the right offsets).
+    // A test pattern, written directly as MCU-ordered data: 8×8 blocks in
+    // raster order (see `jpeg::planar_to_mcu` to convert a raster image).
     let mut src_buf = Aligned::<{ (W as usize) * (H as usize) }>([0u8; (W as usize) * (H as usize)]);
     let src = &mut src_buf.0;
     for y in 0..H as usize {
