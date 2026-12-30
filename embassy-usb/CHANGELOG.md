@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Add the definitions shared by the UVC device and host drivers to `class::uvc`: class constants and control selectors, `StreamControl` and `interval_for_fps()`.
 - Fix the frame descriptors of H.264 and other frame-based formats in the UVC device driver. They contained a `dwMaxVideoFrameBufferSize` field that these formats don't have, so hosts misread the frame intervals.
 - MTP device: `ControlShared::wait_abort()` waits until the host cancels a transaction or resets the device, to stop the transaction before the host's next command arrives.
+- Breaking: add `packet_ms` to the `Config` of the UAC1 `AudioSource`: the milliseconds of samples a packet has room for, 1 by default. With more, a source can catch up after a host skipped polls.
 
 ## 0.7.0 - 2026-12-07
 
