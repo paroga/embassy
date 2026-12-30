@@ -2,20 +2,23 @@
 //!
 //! The VENC of the STM32N6 encodes H.264 frames and JPEG pictures in hardware.
 //!
-//! [`Venc`] owns the peripheral, in a mode: [`H264Mode`] or [`JpegMode`]. [`Venc::new_h264_intra`]
-//! and [`Venc::new_jpeg`] create it in one.
+//! [`Venc`] owns the peripheral, in a mode: [`H264Mode`] or [`JpegMode`]. [`Venc::new_h264`],
+//! [`Venc::new_h264_intra`] and [`Venc::new_jpeg`] create it in one.
 //!
-//! In H.264 mode, [`H264Mode`], the encoder reads the input picture and writes the slice NAL unit,
-//! start code included. It produces a constrained baseline stream of IDR frames, one slice per
-//! frame, at a fixed QP. It writes the SPS and PPS itself, in front of every frame, so a decoder
-//! can start at any of them.
+//! In H.264 mode, [`H264Mode`], the encoder reads the input picture and the reference frame, and
+//! writes the slice NAL unit, start code included, and the reconstructed frame. It produces a
+//! constrained baseline stream of one reference frame, one slice per frame, IDR and P frames at a
+//! fixed QP. It writes the SPS and PPS itself, in front of every IDR frame, so a decoder can start
+//! at any of them.
+//!
+//! [`Venc::new_h264_intra`] makes an encoder of IDR frames only, which needs no reference frames.
 //!
 //! In JPEG mode, [`JpegMode`], it encodes baseline JPEG pictures, 4:2:0, with the standard Huffman
 //! tables. It writes the JFIF header, and the encoder the scan and the EOI marker after it.
 //!
-//! The encoder's DMA must reach the input and output buffers: on the N6 it does not reach FLEXRAM
-//! or the NPU cache RAM, and the RISAFs in front of the other RAMs must let it through, its writes
-//! non-secure.
+//! The encoder's DMA must reach the input, output and reference buffers: on the N6 it does not
+//! reach FLEXRAM or the NPU cache RAM, and the RISAFs in front of the other RAMs must let it
+//! through, its writes non-secure.
 //!
 //! With the `dcache` feature, the driver keeps the D-cache coherent with what the encoder reads
 //! and writes; without it, they have to be in memory the D-cache doesn't cache. The buffers it
@@ -78,7 +81,7 @@ pub enum Error {
     /// The size is out of range, or the QP or quality.
     InvalidConfig,
     /// The buffer of an [`H264Mode`] encoder is too small or misaligned, see
-    /// [`H264Mode::intra_buffer_len`].
+    /// [`H264Mode::buffer_len`] and [`H264Mode::intra_buffer_len`].
     InvalidBuffer,
     /// The input picture is too small or misaligned for the configured size.
     InvalidInput,
@@ -118,6 +121,16 @@ pub enum Picture<'a> {
     },
 }
 
+/// Kind of frame to encode.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum FrameType {
+    /// An IDR frame, with the SPS and PPS before it: a decoder can start here.
+    Idr,
+    /// A P frame, predicted from the previous frame.
+    P,
+}
+
 /// What the encoder is built with: the configuration registers, see
 /// [`Venc::hardware_config`].
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -146,8 +159,10 @@ pub struct H264Config {
     pub fps_num: u32,
     /// Frame rate denominator.
     pub fps_den: u32,
-    /// QP, 0..=51. Lower is better quality and more bits.
+    /// QP of the P frames, 0..=51. Lower is better quality and more bits.
     pub qp: u8,
+    /// QP of the IDR frames relative to `qp`.
+    pub intra_qp_delta: i8,
 }
 
 impl Default for H264Config {
@@ -158,20 +173,30 @@ impl Default for H264Config {
             fps_num: 30,
             fps_den: 1,
             qp: 26,
+            intra_qp_delta: -3,
         }
     }
 }
 
-/// [`Venc`] mode: H.264 frames. It holds the state of the stream, and the encoder's buffer,
+/// [`Venc`] mode: H.264 frames. It holds the state of the stream, and the reference buffers,
 /// borrowed for `'b`.
 pub struct H264Mode<'b> {
     cfg: H264Config,
     level: u8,
     mb_w: u32,
     mb_h: u32,
+    /// Luma and chroma of the two reconstructed frames.
+    rec: [(u32, u32); 2],
+    /// Index into `rec` of the reference frame, the last reconstructed one.
+    reference: usize,
     /// The macroblock info of the last frame.
     mb_info: u32,
+    frame_num: u16,
     idr_pic_id: u8,
+    /// No frame has been encoded since the last error: the next one must be an IDR frame.
+    need_idr: bool,
+    /// IDR frames only, without reconstructed frames.
+    intra: bool,
     _buffers: PhantomData<&'b mut [u8]>,
 }
 
@@ -209,6 +234,14 @@ impl SealedMode for JpegMode {
 }
 impl Mode for JpegMode {}
 
+/// `cfg` for an encoder of IDR frames only.
+fn intra_config(cfg: H264Config) -> H264Config {
+    H264Config {
+        intra_qp_delta: 0,
+        ..cfg
+    }
+}
+
 impl<'d, T: Instance, M: Mode> Venc<'d, T, M> {
     /// Turn the encoder on in `mode`.
     fn start_mode(peri: Peri<'d, T>, mode: M) -> Self {
@@ -235,7 +268,15 @@ impl<'d, T: Instance, M: Mode> Drop for Venc<'d, T, M> {
 }
 
 impl<'b> H264Mode<'b> {
-    /// Bytes of the buffer of an encoder of `width` x `height` IDR frames, see
+    /// Bytes of the reference buffer for a `width` x `height` stream: two reconstructed
+    /// frames in the encoder's own 4:2:0 layout, and the macroblock info of a frame, rounded up
+    /// to a cache line.
+    pub const fn buffer_len(width: u16, height: u16) -> usize {
+        let mbs = (width as usize).div_ceil(16) * (height as usize).div_ceil(16);
+        (mbs * (2 * 384 + MB_INFO_LEN)).next_multiple_of(CACHE_LINE)
+    }
+
+    /// Bytes of the buffer of an encoder of IDR frames only, see
     /// [`new_h264_intra`](Venc::new_h264_intra): the macroblock info of a frame, rounded up to a
     /// cache line.
     pub const fn intra_buffer_len(width: u16, height: u16) -> usize {
@@ -244,7 +285,7 @@ impl<'b> H264Mode<'b> {
     }
 
     /// Check `cfg`, and set up `buffers` for it, before the encoder is set up.
-    fn new(cfg: H264Config, buffers: &'b mut [u8]) -> Result<Self, Error> {
+    fn new(cfg: H264Config, buffers: &'b mut [u8], intra: bool) -> Result<Self, Error> {
         let mb_w = (cfg.width as u32).div_ceil(16);
         let mb_h = (cfg.height as u32).div_ceil(16);
         // The VENC encodes 144x96 macroblock-aligned pictures and larger, the width with up to 12
@@ -259,19 +300,33 @@ impl<'b> H264Mode<'b> {
             || cfg.fps_num > u32::MAX / 2
             || cfg.fps_den == 0
             || cfg.qp > 51
+            || !(0..=51).contains(&(cfg.qp as i16 + cfg.intra_qp_delta as i16))
         {
             return Err(Error::InvalidConfig);
         }
         let level = level(mb_w, mb_h, cfg.fps_num.div_ceil(cfg.fps_den)).ok_or(Error::InvalidConfig)?;
-        let need = Self::intra_buffer_len(cfg.width, cfg.height);
+        let need = match intra {
+            false => Self::buffer_len(cfg.width, cfg.height),
+            true => Self::intra_buffer_len(cfg.width, cfg.height),
+        };
         let base = buffers.as_ptr() as u32;
         if buffers.len() < need || base as usize % CACHE_LINE != 0 {
             return Err(Error::InvalidBuffer);
         }
+        let mbs = mb_w * mb_h;
+        let (rec, mb_info) = match intra {
+            false => {
+                let chroma = base + 2 * mbs * 256;
+                let rec = [(base, chroma), (base + mbs * 256, chroma + mbs * 128)];
+                (rec, chroma + 2 * mbs * 128)
+            }
+            // Not written, nor read: the registers point at memory the encoder may read.
+            true => ([(base, base); 2], base),
+        };
         // The encoder reads the macroblock info of the last frame, before it wrote any: start
         // from zeros, so that the stream doesn't depend on what the buffer held.
-        buffers[..need].fill(0);
-        // The encoder writes it behind the cache's back: drop what the cache holds of it.
+        buffers[(mb_info - base) as usize..need].fill(0);
+        // The encoder writes these behind the cache's back: drop what the cache holds of them.
         dcache::clean_invalidate(&buffers[..need]);
 
         Ok(Self {
@@ -279,8 +334,13 @@ impl<'b> H264Mode<'b> {
             level,
             mb_w,
             mb_h,
-            mb_info: base,
+            rec,
+            mb_info,
+            reference: 1,
+            frame_num: 0,
             idr_pic_id: 0,
+            need_idr: true,
+            intra,
             _buffers: PhantomData,
         })
     }
@@ -292,63 +352,101 @@ impl<'b> H264Mode<'b> {
         Ok(w.at)
     }
 
-    /// Set up a frame, with its output into `dst`. Returns the length of the header the CPU
-    /// wrote, the SPS and PPS, which the encoder carries on from the 8-byte word holding its end.
-    fn begin<T: Instance>(&mut self, dst: &mut [u8]) -> Result<usize, Error> {
+    /// Set up a frame of `kind`, which may turn into an IDR frame, with its output into `dst`.
+    /// Returns the frame type, the length of the header the CPU wrote, the SPS and PPS of an IDR
+    /// frame, which the encoder carries on from the 8-byte word holding its end.
+    fn begin<T: Instance>(&mut self, kind: FrameType, dst: &mut [u8]) -> Result<(FrameType, usize), Error> {
+        let kind = if self.need_idr || self.intra {
+            FrameType::Idr
+        } else {
+            kind
+        };
         if dst.as_ptr() as usize % CACHE_LINE != 0 {
             return Err(Error::InvalidOutput);
         }
-        let header = self.headers(dst).map_err(|_| Error::InvalidOutput)?;
+        let header = match kind {
+            FrameType::Idr => self.headers(dst).map_err(|_| Error::InvalidOutput)?,
+            FrameType::P => 0,
+        };
+        let qp = match kind {
+            FrameType::Idr => (self.cfg.qp as i16 + self.cfg.intra_qp_delta as i16) as u8,
+            FrameType::P => self.cfg.qp,
+        };
+        let rec = self.rec[1 - self.reference];
+        let reference = self.rec[self.reference];
 
         let regs = T::regs();
-        self.frame_registers(regs);
+        self.frame_registers(regs, kind, qp);
         stream_registers(regs, dst, header)?;
-        // The reference and reconstructed frames are not read nor written, but point at memory
-        // the encoder may read.
-        regs.base_ref_lum().write_value(self.mb_info);
-        regs.base_ref_chr().write_value(self.mb_info);
-        regs.h264_base_ref_lum2().write_value(self.mb_info);
-        regs.h264_base_ref_chr2().write_value(self.mb_info);
-        regs.base_rec_lum().write_value(self.mb_info);
-        regs.base_rec_chr().write_value(self.mb_info);
+        regs.base_ref_lum().write_value(reference.0);
+        regs.base_ref_chr().write_value(reference.1);
+        regs.h264_base_ref_lum2().write_value(reference.0);
+        regs.h264_base_ref_chr2().write_value(reference.1);
+        regs.base_rec_lum().write_value(rec.0);
+        regs.base_rec_chr().write_value(rec.1);
         // CABAC contexts and the segment map are unused, but the encoder may fetch them: point
         // them at memory it can read. The segment map's base is SWREG71, JPEG's 8th luma
         // quantization register.
-        regs.base_cabac_ctx().write_value(self.mb_info);
-        regs.jpeg_quant_luma(7).write_value(self.mb_info);
+        regs.base_cabac_ctx().write_value(rec.0);
+        regs.jpeg_quant_luma(7).write_value(rec.0);
         // The encoder writes the info of every macroblock there, MV_WRITE or not, and reads
         // that of the last frame back: the stream depends on it.
         regs.base_mv_write().write_value(self.mb_info);
-        Ok(header)
+        Ok((kind, header))
     }
 
-    /// Finish a frame that ended with `result`: its length in `dst`.
-    fn end<T: Instance>(&mut self, result: Result<(), Error>, dst: &[u8], aligned: usize) -> Result<usize, Error> {
-        result?;
-        self.idr_pic_id = (self.idr_pic_id + 1) % 16;
-        Ok(stream_len(T::regs(), dst, aligned))
+    /// Finish a frame of `kind` that ended with `result`: its length in `dst`.
+    fn end<T: Instance>(
+        &mut self,
+        kind: FrameType,
+        result: Result<(), Error>,
+        dst: &[u8],
+        aligned: usize,
+    ) -> Result<usize, Error> {
+        if let Err(e) = result {
+            self.need_idr = true;
+            return Err(e);
+        }
+        let regs = T::regs();
+        let len = stream_len(regs, dst, aligned);
+        if !self.intra {
+            self.reference = 1 - self.reference;
+        }
+        self.frame_num = match kind {
+            FrameType::Idr => {
+                self.idr_pic_id = (self.idr_pic_id + 1) % 16;
+                1
+            }
+            FrameType::P => self.frame_num.wrapping_add(1),
+        };
+        self.need_idr = false;
+        Ok(len)
     }
 
-    fn swreg14(&self) -> pac::venc::regs::Swreg14 {
+    fn swreg14(&self, kind: FrameType) -> pac::venc::regs::Swreg14 {
         let mut w = pac::venc::regs::Swreg14(0);
         w.set_int_timeout(true);
         w.set_mv_write(true);
         w.set_width(self.mb_w as u16);
         w.set_height(self.mb_h as u16);
         w.set_rec_write_buffer(true);
-        // No reconstructed frame: none is a reference.
-        w.set_rec_write_disable(true);
-        // IDR.
-        w.set_picture_type(1);
+        w.set_rec_write_disable(self.intra);
+        w.set_picture_type(match kind {
+            FrameType::Idr => 1,
+            FrameType::P => 0,
+        });
         // H.264.
         w.set_encoding_mode(3);
         w
     }
 
     /// The registers that depend on the frame, or that the encoder also uses for its results.
-    fn frame_registers(&self, regs: Regs) {
-        let qp = self.cfg.qp;
+    fn frame_registers(&self, regs: Regs, kind: FrameType, qp: u8) {
         let p = Penalties::new(qp);
+        let frame_num = match kind {
+            FrameType::Idr => 0,
+            FrameType::P => self.frame_num,
+        };
         regs.swreg16().write(|w| {
             w.set_pic_init_qp(self.cfg.qp);
             w.set_slice_alpha((SLICE_ALPHA_DIV2 as u8) & 0xF);
@@ -356,10 +454,23 @@ impl<'b> H264Mode<'b> {
             w.set_chroma_qp((CHROMA_QP_OFFSET as u8) & 0x1F);
             w.set_idr_pic_id(self.idr_pic_id);
         });
-        regs.swreg17().write(|w| w.set_ip_prev_mode_favor(p.prev_mode_favor));
+        regs.swreg17().write(|w| {
+            w.set_frame_num(frame_num);
+            w.set_ip_prev_mode_favor(p.prev_mode_favor);
+        });
         regs.swreg18().write(|w| {
             w.set_ip_intra16_favor(p.intra16_favor);
             w.set_inter4_restrict(self.level >= 31);
+        });
+        regs.swreg19().write(|w| {
+            w.set_split_mv(true);
+            w.set_dmv_penalty_qp(p.dmv_qp);
+            w.set_dmv_penalty4p(p.dmv_4p);
+            w.set_dmv_penalty1p(p.dmv_1p);
+        });
+        regs.swreg21().write(|w| {
+            w.set_inter_favor(p.inter_favor);
+            w.set_skip_penalty(p.skip_penalty);
         });
         regs.swreg25().write(|w| w.set_mad_threshold(16));
         regs.swreg237().write(|w| w.set_mad_threshold2(8));
@@ -374,9 +485,11 @@ impl<'b> H264Mode<'b> {
         for i in 0..2 {
             regs.roi(i).write_value(pac::venc::regs::Roi(0xFFFF_FFFF));
         }
+        regs.swreg36().write(|w| w.set_h264_long_term_penalty(p.long_term));
         regs.swreg62().write(|w| {
             w.set_zero_mv_favor(10);
             w.set_mvc_view_id(1);
+            w.set_mvc_anchor_pic_flag(frame_num == 1);
         });
         // The same penalties for the three MB segments, which are unused.
         for seg in 0..3 {
@@ -384,12 +497,23 @@ impl<'b> H264Mode<'b> {
             seg.intra_penalty4()
                 .write(|w| w.set_i4_prev_mode_favor(p.prev_mode_favor));
             seg.cost().write(|w| w.set_i16_favor(p.intra16_favor));
+            seg.favor().write(|w| {
+                w.set_inter_favor(p.inter_favor);
+                w.set_skip_penalty(p.skip_penalty);
+                w.set_golden_penalty(p.long_term);
+            });
+            seg.split_penalty1().write(|w| w.set_dmv_penalty_qp(p.dmv_qp));
         }
         regs.swreg297().write(|w| {
             w.set_mbrc_qp_delta_range(10);
             w.set_mb_rc_slice_qp_offset((slice_qp_offset(qp) as u8) & 0x3F);
         });
-        regs.swreg410().write(|w| w.set_mb_complexity_offset(17));
+        regs.swreg410().write(|w| {
+            w.set_mb_complexity_offset(match kind {
+                FrameType::Idr => 17,
+                FrameType::P => 15,
+            })
+        });
         // Results of the previous frame, cleared.
         regs.swreg38().write(|_| {});
         regs.squared_error().write_value(0);
@@ -465,16 +589,30 @@ impl<'b> H264Mode<'b> {
 }
 
 impl<'d, 'b, T: Instance> Venc<'d, T, H264Mode<'b>> {
-    /// Create an H.264 encoder of IDR frames only: no frame is kept as a reference. `buffers`
-    /// holds the macroblock info, [`H264Mode::intra_buffer_len`] bytes at a multiple of 32; the
-    /// encoder owns it while it lives.
+    /// Create an H.264 encoder. `buffers` holds the reference frames,
+    /// [`H264Mode::buffer_len`] bytes at a multiple of 32; the encoder owns it while it lives.
+    pub fn new_h264(
+        peri: Peri<'d, T>,
+        _irq: impl interrupt::typelevel::Binding<T::Interrupt, InterruptHandler<T>> + 'd,
+        cfg: H264Config,
+        buffers: &'b mut [u8],
+    ) -> Result<Self, Error> {
+        let mode = H264Mode::new(cfg, buffers, false)?;
+        Ok(Venc::start_mode(peri, mode))
+    }
+
+    /// Create an H.264 encoder of IDR frames only: every frame is one, whatever
+    /// [`encode`](Self::encode) is asked for, and no frame is kept as a reference. `buffers`
+    /// holds the macroblock info, [`H264Mode::intra_buffer_len`] bytes at a multiple of 32, a
+    /// sixteenth of what [`new_h264`](Self::new_h264) needs. The frames are larger than P
+    /// frames, and `qp` is their QP.
     pub fn new_h264_intra(
         peri: Peri<'d, T>,
         _irq: impl interrupt::typelevel::Binding<T::Interrupt, InterruptHandler<T>> + 'd,
         cfg: H264Config,
         buffers: &'b mut [u8],
     ) -> Result<Self, Error> {
-        let mode = H264Mode::new(cfg, buffers)?;
+        let mode = H264Mode::new(intra_config(cfg), buffers, true)?;
         Ok(Venc::start_mode(peri, mode))
     }
 
@@ -484,20 +622,21 @@ impl<'d, 'b, T: Instance> Venc<'d, T, H264Mode<'b>> {
     }
 
     /// Write the SPS and PPS, with their start codes, into `dst`. [`encode`](Self::encode)
-    /// writes them before every frame anyway.
+    /// writes them before every IDR frame anyway.
     pub fn headers(&self, dst: &mut [u8]) -> Result<usize, Error> {
         self.mode.headers(dst)
     }
 
     /// Encode `picture` into `dst`, which must start at a multiple of 32 bytes. Returns the
-    /// bytes written: an Annex B byte stream.
-    pub async fn encode(&mut self, picture: Picture<'_>, dst: &mut [u8]) -> Result<usize, Error> {
+    /// bytes written: an Annex B byte stream. The first frame, and the first after an error,
+    /// is an IDR frame whatever `kind` says.
+    pub async fn encode(&mut self, picture: Picture<'_>, kind: FrameType, dst: &mut [u8]) -> Result<usize, Error> {
         let input = input_regs(self.mode.cfg.width, self.mode.cfg.height, picture)?;
-        let header = self.mode.begin::<T>(dst)?;
+        let (kind, header) = self.mode.begin::<T>(kind, dst)?;
         let aligned = header & !7;
         input.write(T::regs());
-        let result = run::<T>(self.mode.swreg14()).await;
-        self.mode.end::<T>(result, dst, aligned)
+        let result = run::<T>(self.mode.swreg14(kind)).await;
+        self.mode.end::<T>(kind, result, dst, aligned)
     }
 }
 
@@ -893,7 +1032,31 @@ fn init_registers(regs: Regs) {
         w.set_pskip_mode(true);
     });
     regs.swreg411().write(|w| w.set_mb_qp_delta_gain(0x199));
+    // Motion vector cost tables: of the vector difference, for full and quarter pixel steps.
+    for (i, &v) in DMV_PENALTY.iter().enumerate() {
+        regs.dmv_penalty(i).write_value(v);
+    }
+    for (i, &v) in DMV_QPEL_PENALTY.iter().enumerate() {
+        regs.dmv_qpel_penalty(i).write_value(v);
+    }
 }
+
+/// DMV_PENALTY: cost of a motion vector difference of 4i..4i+3 full pixels, `(4 sqrt(24 n) + 1) / 2`.
+const DMV_PENALTY: [u32; 32] = [
+    0x000A0E11, 0x1416181A, 0x1C1D1F20, 0x22232526, 0x27282A2B, 0x2C2D2E2F, 0x30313233, 0x34353637, 0x3738393A,
+    0x3B3C3C3D, 0x3E3F3F40, 0x41424243, 0x44454546, 0x47474849, 0x494A4B4B, 0x4C4D4D4E, 0x4E4F5050, 0x51515253,
+    0x53545455, 0x55565757, 0x58585959, 0x5A5A5B5B, 0x5C5C5D5D, 0x5E5E5F5F, 0x60606161, 0x62626363, 0x64646565,
+    0x66666767, 0x68686969, 0x6A6A6A6B, 0x6B6C6C6D, 0x6D6E6E6E,
+];
+
+/// DMV_QPEL_PENALTY: cost of a quarter pixel motion vector difference: the bits of its signed
+/// Exp-Golomb code.
+const DMV_QPEL_PENALTY: [u32; 32] = [
+    0x01030505, 0x07070707, 0x09090909, 0x09090909, 0x0B0B0B0B, 0x0B0B0B0B, 0x0B0B0B0B, 0x0B0B0B0B, 0x0D0D0D0D,
+    0x0D0D0D0D, 0x0D0D0D0D, 0x0D0D0D0D, 0x0D0D0D0D, 0x0D0D0D0D, 0x0D0D0D0D, 0x0D0D0D0D, 0x0F0F0F0F, 0x0F0F0F0F,
+    0x0F0F0F0F, 0x0F0F0F0F, 0x0F0F0F0F, 0x0F0F0F0F, 0x0F0F0F0F, 0x0F0F0F0F, 0x0F0F0F0F, 0x0F0F0F0F, 0x0F0F0F0F,
+    0x0F0F0F0F, 0x0F0F0F0F, 0x0F0F0F0F, 0x0F0F0F0F, 0x0F0F0F0F,
+];
 
 /// Offset that moves `qp` into 15..=36 for the encoder's MB rate control tables.
 fn slice_qp_offset(qp: u8) -> i8 {
@@ -911,14 +1074,27 @@ fn slice_qp_offset(qp: u8) -> i8 {
 struct Penalties {
     intra16_favor: u16,
     prev_mode_favor: u8,
+    inter_favor: u16,
+    skip_penalty: u8,
+    dmv_qp: u16,
+    dmv_4p: u16,
+    dmv_1p: u16,
+    long_term: u8,
 }
 
 impl Penalties {
     fn new(qp: u8) -> Self {
         let q = qp as usize;
+        let dmv_qp = DMV_QP[q];
         Self {
             intra16_favor: INTRA16_FAVOR[q],
             prev_mode_favor: PREV_MODE_FAVOR[q],
+            inter_favor: INTER_FAVOR[q],
+            skip_penalty: SKIP_PENALTY[q],
+            dmv_qp,
+            dmv_4p: DMV_4P[q] as u16,
+            dmv_1p: DMV_1P[q] as u16,
+            long_term: (dmv_qp / 2).min(255) as u8,
         }
     }
 }
@@ -933,6 +1109,31 @@ const INTRA16_FAVOR: [u16; 52] = [
 const PREV_MODE_FAVOR: [u8; 52] = [
     7, 7, 8, 8, 9, 9, 10, 10, 11, 12, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 27, 29, 30, 32, 34, 36, 38,
     41, 43, 46, 49, 51, 55, 58, 61, 65, 69, 73, 78, 82, 87, 93, 98, 104, 110, 117, 124, 132, 140,
+];
+/// Per QP: bias for inter prediction.
+const INTER_FAVOR: [u16; 52] = [
+    4, 4, 5, 6, 6, 7, 8, 9, 10, 12, 13, 15, 17, 19, 21, 24, 26, 30, 34, 38, 42, 48, 53, 60, 68, 76, 85, 96, 107, 121,
+    136, 152, 171, 192, 215, 242, 272, 305, 342, 384, 431, 484, 544, 610, 685, 769, 863, 969, 1088, 1221, 1370, 1538,
+];
+/// Per QP: cost of a skipped macroblock.
+const SKIP_PENALTY: [u8; 52] = [
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 240, 224, 208, 192, 176, 160, 144, 128, 112, 96, 80, 64, 60,
+    56, 52, 48, 44, 40, 36, 32, 28, 24, 20, 18, 16, 16, 15, 15, 14, 14, 13, 13, 12, 12, 11, 11, 10, 10, 9, 9, 8,
+];
+/// Per QP: cost of a motion vector difference.
+const DMV_QP: [u16; 52] = [
+    2, 2, 3, 3, 3, 4, 4, 4, 5, 6, 6, 7, 8, 9, 10, 11, 13, 14, 16, 18, 20, 23, 26, 29, 32, 36, 40, 45, 51, 57, 64, 72,
+    81, 91, 102, 114, 128, 144, 161, 181, 203, 228, 256, 287, 323, 362, 406, 456, 512, 575, 645, 724,
+];
+/// Per QP: cost of a 4-pixel motion vector step.
+const DMV_4P: [u8; 52] = [
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2,
+    2, 2, 2, 3, 3, 3, 4, 4, 5, 6, 6, 7, 8, 9,
+];
+/// Per QP: cost of a 1-pixel motion vector step.
+const DMV_1P: [u8; 52] = [
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 4, 4, 5, 5, 6, 6, 7, 8, 9, 10, 11, 13,
+    14, 16, 18, 20, 23, 26, 29, 32, 36, 41, 46, 51, 58, 65, 72,
 ];
 
 /// RBSP bits, MSB first.
