@@ -13,8 +13,9 @@
 //! in front of every IDR frame, so a decoder can start at any of them.
 //!
 //! [`Venc::set_options`] changes the options of the next frames, [`H264Options`]: the deblocking
-//! filter, the 8x8 transform of high profile, and more. [`Venc::frame_stats`] tells what the
-//! encoder found in the last frame, such as its mean QP and its squared error.
+//! filter, the 8x8 transform of high profile, cyclic intra refresh, an intra area, and more.
+//! [`Venc::frame_stats`] tells what the encoder found in the last frame, such as its mean QP and
+//! its squared error.
 //!
 //! [`Venc::set_slice_rows`] splits each frame into slices of a few macroblock rows, which
 //! [`RowFrame::ready`] hands out as the encoder finishes them, to send a frame while the rest of
@@ -201,6 +202,27 @@ pub enum Deblocking {
     OffAtSliceEdges,
 }
 
+/// A rectangle of macroblocks: columns `left..right` and rows `top..bottom`.
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct MbArea {
+    /// First column.
+    pub left: u8,
+    /// First row.
+    pub top: u8,
+    /// Column after the last.
+    pub right: u8,
+    /// Row after the last.
+    pub bottom: u8,
+}
+
+impl MbArea {
+    /// Whether it holds no macroblock.
+    pub fn is_empty(&self) -> bool {
+        self.left >= self.right || self.top >= self.bottom
+    }
+}
+
 /// Options of an H.264 encoder that may change from one frame to the next, see
 /// [`Venc::set_options`]. Those in the SPS or PPS, `chroma_qp_offset`, `constrained_intra` and
 /// `transform_8x8`, make the next frame an IDR frame when they change. The defaults are what an
@@ -225,6 +247,14 @@ pub struct H264Options {
     pub transform_8x8: bool,
     /// Motion vectors in quarter pixels; else whole pixels only, faster but larger.
     pub quarter_pel: bool,
+    /// Cyclic intra refresh: in each P frame, macroblocks `cir_start`, `cir_start +
+    /// cir_interval`, … are intra, so that the picture refreshes without large IDR frames, and
+    /// errors fade. Off with an interval of 0.
+    pub cir_interval: u16,
+    /// First macroblock of the cyclic intra refresh.
+    pub cir_start: u16,
+    /// Macroblocks that are intra in every frame, if any.
+    pub intra_area: Option<MbArea>,
 }
 
 impl Default for H264Options {
@@ -237,6 +267,9 @@ impl Default for H264Options {
             constrained_intra: false,
             transform_8x8: false,
             quarter_pel: true,
+            cir_interval: 0,
+            cir_start: 0,
+            intra_area: None,
         }
     }
 }
@@ -693,10 +726,21 @@ impl<'b> H264Mode<'b> {
             w.set_min_qp(qp);
             w.set_max_qp(qp);
         });
-        // Intra area and regions of interest outside the picture: disabled.
-        regs.swreg56().write_value(pac::venc::regs::Swreg56(0xFFFF_FFFF));
+        // The last column and row, not those after. Areas outside the picture, all ones, are off.
+        let area = |a: Option<MbArea>| match a {
+            Some(a) if !a.is_empty() => {
+                (a.left as u32) << 24 | (a.right as u32 - 1) << 16 | (a.top as u32) << 8 | (a.bottom as u32 - 1)
+            }
+            _ => 0xFFFF_FFFF,
+        };
+        regs.swreg56().write_value(pac::venc::regs::Swreg56(area(o.intra_area)));
+        regs.swreg57().write(|w| {
+            w.set_cir_start(if o.cir_interval == 0 { 0 } else { o.cir_start });
+            w.set_cir_interval(o.cir_interval);
+        });
+        // No regions of interest.
         for i in 0..2 {
-            regs.roi(i).write_value(pac::venc::regs::Roi(0xFFFF_FFFF));
+            regs.roi(i).write_value(pac::venc::regs::Roi(area(None)));
         }
         regs.swreg36().write(|w| w.set_h264_long_term_penalty(p.long_term));
         regs.swreg62().write(|w| {
@@ -896,7 +940,7 @@ impl<'d, 'b, T: Instance> Venc<'d, T, H264Mode<'b>> {
     }
 
     /// Change the options of the next frames. A change of the SPS or PPS makes the next frame an
-    /// IDR frame.
+    /// IDR frame. The areas are in macroblocks, and may reach outside the picture.
     pub fn set_options(&mut self, opts: H264Options) -> Result<(), Error> {
         if !opts.is_valid() {
             return Err(Error::InvalidConfig);
