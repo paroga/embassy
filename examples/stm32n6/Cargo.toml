@@ -12,6 +12,8 @@ embassy-sync = { version = "0.9.0", path = "../../embassy-sync", features = ["de
 embassy-executor = { version = "0.10.0", path = "../../embassy-executor", features = ["platform-cortex-m", "executor-thread", "executor-interrupt", "unsafe-assume-single-core", "defmt"] }
 embassy-time = { version = "0.5.2", path = "../../embassy-time", features = ["defmt", "defmt-timestamp-uptime", "tick-hz-32_768"] }
 embassy-net = { version = "0.9.1", path = "../../embassy-net", features = ["defmt", "tcp", "tcp-listener", "udp", "dhcpv4", "dhcpv4-server", "multicast", "medium-ethernet", "ipv6", "icmp-ping-reply"] }
+# Only to set the socket counts: camera_usb_sim listens on three TCP ports, the default is two.
+xarxa = { version = "0.15.0", default-features = false, features = ["tcp-listener-count-3"] }
 embassy-usb = { version = "0.7.0", path = "../../embassy-usb", features = ["defmt", "high-speed", "max-interface-count-6"] }
 embassy-futures = { version = "0.1.2", path = "../../embassy-futures" }
 # mDNS for usb_ethernet. edge-nal-embassy for the xarxa-based embassy-net is not released yet.
@@ -64,6 +66,14 @@ overflow-checks = true # <-
 debug = 2
 opt-level = "s"
 
+# Only for camera_usb_sim, which does not fit into the 256 KB for the code otherwise. Not for all
+# examples: it inlines the initializers of large statics into main, whose stack frame then grows
+# by several times their size.
+[profile.release-lto]
+inherits = "release"
+codegen-units = 1
+lto = "fat"
+
 # cargo test --release
 [profile.bench]
 codegen-units = 1
@@ -73,6 +83,15 @@ incremental = false
 lto = 'fat'
 opt-level = 3 # <-
 overflow-checks = false # <-
+
+[features]
+# For camera_usb_sim, which needs the profile `release-lto`: without the feature, building all
+# examples leaves it out.
+camera-usb-sim = []
+
+[[bin]]
+name = "camera_usb_sim"
+required-features = ["camera-usb-sim"]
 
 [package.metadata.embassy]
 build = [
