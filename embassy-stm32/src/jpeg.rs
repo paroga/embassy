@@ -1882,6 +1882,116 @@ pub fn planar_to_mcu(info: &ImageInfo, src: PlanarYCbCr<'_>, mcu: &mut [u8]) -> 
     Ok(())
 }
 
+/// Moves the luma of an MCU row into a plane with a DMA channel with 2D addressing, for
+/// [`mcu_to_nv12`] without the CPU: the luma is only a reordering of 8-byte block rows, which a
+/// DMA does with no CPU time, while the CPU interleaves the chroma with
+/// [`mcu_to_nv12_chroma`].
+#[cfg(gpdma2d)]
+pub struct McuLuma<'d> {
+    ch: crate::dma::Channel<'d>,
+    list: LumaList,
+}
+
+/// The four items of an MCU row's luma, one per 8x8 block of the MCU, aligned so that they
+/// don't cross a 64 KB boundary.
+#[cfg(gpdma2d)]
+#[repr(C, align(128))]
+struct LumaList(Table<crate::dma::TwoDItem, 4>);
+
+#[cfg(gpdma2d)]
+impl<'d> McuLuma<'d> {
+    /// Use `ch`, which must have 2D addressing: on the STM32N6, HPDMA1 and GPDMA1 channels 12
+    /// to 15. On the STM32N6, a secure channel ([`rcc::promote_hpdma1_channel`]).
+    pub fn new(ch: crate::dma::Channel<'d>) -> Self {
+        Self {
+            ch,
+            list: LumaList(Table::new([Default::default(); 4])),
+        }
+    }
+
+    /// Start moving the luma of the 4:2:0 MCU row `mcu` into `y`, its lines `y_stride` bytes
+    /// apart; the returned transfer ends when it is done. All 16 lines of every MCU are
+    /// written, the edges of the image included: `y` holds `15 * y_stride + 16 * mcus` bytes,
+    /// with `y_stride` at least `16 * mcus`, at most 8192, and a multiple of 8.
+    ///
+    /// The DMA reads and writes the memory, not the D-cache: it must hold no dirty line of
+    /// `mcu` (none, as [`Jpeg::decode_rows`] hands it), and no line of `y` at all, until the
+    /// transfer is done. Don't leak the transfer, for example with [`core::mem::forget`]: the DMA
+    /// would go on with buffers that are no longer borrowed.
+    pub fn start<'a>(
+        &'a mut self,
+        info: &ImageInfo,
+        mcu: &'a [u8],
+        y: &'a mut [u8],
+        y_stride: usize,
+    ) -> Result<crate::dma::LinkedListTransfer<'a>, Error> {
+        self.list.0.items = luma_items(info, mcu, y, y_stride)?;
+        self.list.0.link_sequential();
+        dcache::clean_value(&self.list);
+        let mut options = TransferOptions::default();
+        options.complete_transfer_ir = true;
+        Ok(unsafe { self.ch.linked_list(&mut self.list.0, options) })
+    }
+}
+
+/// The items of [`McuLuma::start`], not linked yet.
+#[cfg(gpdma2d)]
+fn luma_items(info: &ImageInfo, mcu: &[u8], y: &mut [u8], y_stride: usize) -> Result<[crate::dma::TwoDItem; 4], Error> {
+    use crate::dma::TwoDConfig;
+    use crate::pac::gpdma::vals::{Ap, Dw};
+
+    if info.color_space != ColorSpace::YCbCr || info.subsampling != ChromaSubsampling::S420 {
+        return Err(Error::Unsupported);
+    }
+    let mcus = info.mcus_x();
+    if mcu.len() != info.mcu_row_len()
+        || !(1..=2048).contains(&mcus)
+        || !y_stride.is_multiple_of(8)
+        || y_stride < 16 * mcus
+        || y_stride > 8192
+        || y.len() < 15 * y_stride + 16 * mcus
+        || !(mcu.as_ptr() as usize).is_multiple_of(8)
+        || !(y.as_ptr() as usize).is_multiple_of(8)
+    {
+        return Err(Error::InvalidConfig);
+    }
+    let ys = y_stride as i32;
+    let mut items = [crate::dma::TwoDItem::default(); 4];
+    for (i, item) in items.iter_mut().enumerate() {
+        // Block i of each MCU: its 8 rows of 8 bytes, one burst each, into the lines of
+        // the plane; then on to the same block of the next MCU, 384 bytes on in `mcu` and
+        // 16 pixels on in `y`.
+        let src = mcu[i * 64..].as_ptr();
+        let dst = y[(i & 1) * 8 + (i >> 1) * 8 * y_stride..].as_mut_ptr();
+        let mut cfg = TwoDConfig::default();
+        cfg.linear.transfer_complete_mode = crate::dma::TransferCompleteMode::LastLinkedListItem;
+        cfg.block_repeat_count = (mcus - 1) as u16;
+        cfg.dst_addr_offset = (ys - 8) as i16;
+        cfg.block_src_addr_offset = 384 - 64;
+        cfg.block_dst_addr_offset = 16 - 8 * ys;
+        *item =
+            unsafe { crate::dma::TwoDItem::new_copy::<u32>(src as *const u32, dst as *mut u32, 16, true, true, cfg) };
+        let tr1 = &mut item.item.tr1;
+        // A burst of 8 bytes: a double word on the HPDMA's 64-bit ports, two words else.
+        #[cfg(stm32n6)]
+        {
+            tr1.set_sdw(Dw::DoubleWord);
+            tr1.set_ddw(Dw::DoubleWord);
+            tr1.set_ssec(true);
+            tr1.set_dsec(true);
+        }
+        #[cfg(not(stm32n6))]
+        {
+            let _ = Dw::Word;
+            tr1.set_sbl_1(1);
+            tr1.set_dbl_1(1);
+        }
+        tr1.set_sap(Ap::Port0);
+        tr1.set_dap(Ap::Port0);
+    }
+    Ok(items)
+}
+
 /// NV12 output of [`mcu_to_nv12`]: a luma plane, then a plane of interleaved
 /// Cb/Cr pairs (Cb first) at half the resolution in both directions.
 pub struct Nv12Mut<'a> {

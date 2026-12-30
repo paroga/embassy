@@ -212,8 +212,8 @@ impl Item {
 
     /// The item's transfer count in number of destination words.
     pub fn transfer_count(&self) -> usize {
-        let word_size: WordSize = self.tr1.ddw().into();
-        self.br1.bndt() as usize / word_size.bytes()
+        // The field is the logarithm of the size in bytes. HPDMA also has 8-byte words.
+        self.br1.bndt() as usize >> self.tr1.ddw().to_bits()
     }
 }
 
@@ -501,5 +501,21 @@ impl<T: LinkedListItem, const N: usize> Table<T, N> {
         );
 
         address as u16
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transfer_count_of_every_word_size() {
+        // 3 is a double word, which only the HPDMA has: other chips don't name the value.
+        for (ddw, count) in [(0, 512), (1, 256), (2, 128), (3, 64)] {
+            let mut item = Item::default();
+            item.br1.set_bndt(512);
+            item.tr1.set_ddw(ddw.into());
+            assert_eq!(item.transfer_count(), count);
+        }
     }
 }
