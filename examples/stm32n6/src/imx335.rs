@@ -38,6 +38,18 @@ const REG_HOLD: u16 = 0x3001;
 const REG_GAIN: u16 = 0x30E8;
 // Shutter, 24-bit lines (LSB at 0x3058). Effective exposure ≈ (VMAX − shutter).
 const REG_SHUTTER: u16 = 0x3058;
+// Black level, 10 bits (LSB at 0x3302).
+#[allow(dead_code)]
+const REG_BLKLEVEL: u16 = 0x3302;
+
+/// Lines per frame at 30 fps (`FRAMERATE_30FPS`).
+pub const VMAX: u32 = 4500;
+/// The shortest exposure: the shutter is less than `VMAX`.
+#[allow(dead_code)]
+pub const MIN_EXPOSURE_LINES: u32 = 4;
+/// The longest exposure at 30 fps: the shutter is at least 9.
+#[allow(dead_code)]
+pub const MAX_EXPOSURE_LINES: u32 = VMAX - 9;
 
 /// Errors surfaced by the IMX335 driver. The variants stay coarse on
 /// purpose — the example logs them via defmt and gives up.
@@ -229,6 +241,7 @@ impl<'d> Imx335<'d> {
     /// Set analog gain in 0.1 dB units (0..720). The IMX335's native unit
     /// is 0.3 dB; we divide by 3 internally. Writes happen inside a HOLD
     /// envelope so the value is committed atomically.
+    #[allow(dead_code)]
     pub fn set_gain_db_x10(&mut self, gain_db_x10: u16) -> Result<(), Error> {
         let raw = (gain_db_x10 / 3).min(240); // max ~72 dB
         self.write_reg(REG_HOLD, 1)?;
@@ -241,6 +254,7 @@ impl<'d> Imx335<'d> {
     /// Set the shutter ("storage") line count. Effective integration time
     /// is `(VMAX − shutter)` lines; lower values = longer exposure. The
     /// minimum the IMX335 accepts is 9.
+    #[allow(dead_code)]
     pub fn set_shutter_lines(&mut self, lines: u32) -> Result<(), Error> {
         let v = lines.max(9);
         self.write_reg(REG_HOLD, 1)?;
@@ -249,6 +263,29 @@ impl<'d> Imx335<'d> {
         self.write_reg(REG_SHUTTER + 2, (v >> 16) as u8)?;
         self.write_reg(REG_HOLD, 0)?;
         Ok(())
+    }
+
+    /// Set the exposure time, `lines` from [`MIN_EXPOSURE_LINES`] to
+    /// [`MAX_EXPOSURE_LINES`], and the gain together, so that they apply at the same frame.
+    #[allow(dead_code)]
+    pub fn set_exposure(&mut self, lines: u32, gain_db_x10: u16) -> Result<(), Error> {
+        let shutter = VMAX - lines.clamp(MIN_EXPOSURE_LINES, MAX_EXPOSURE_LINES);
+        let gain = (gain_db_x10 / 3).min(240);
+        self.write_reg(REG_HOLD, 1)?;
+        self.write_reg(REG_SHUTTER, shutter as u8)?;
+        self.write_reg(REG_SHUTTER + 1, (shutter >> 8) as u8)?;
+        self.write_reg(REG_SHUTTER + 2, (shutter >> 16) as u8)?;
+        self.write_reg(REG_GAIN, gain as u8)?;
+        self.write_reg(REG_GAIN + 1, (gain >> 8) as u8)?;
+        self.write_reg(REG_HOLD, 0)
+    }
+
+    /// The black level the sensor adds to its components, in 10 bits.
+    #[allow(dead_code)]
+    pub fn black_level(&mut self) -> Result<u16, Error> {
+        let lo = self.read_reg(REG_BLKLEVEL)?;
+        let hi = self.read_reg(REG_BLKLEVEL + 1)?;
+        Ok(u16::from_le_bytes([lo, hi & 0x03]))
     }
 
     /// Put the sensor back into standby (stops the CSI output).
