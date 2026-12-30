@@ -18,6 +18,7 @@ DCMIPP:
 - feat: stm32/dcmipp: `ColorMatrix` constants for full range YUV (`RGB_TO_YUV601_FULL`, `RGB_TO_YUV709_FULL`) and from YUV to RGB (`YUV601_TO_RGB` and others), for sensors that send YUV.
 - feat: stm32/dcmipp: decimation of the input of Pipe1 and before the downsize of Pipe1 and Pipe2, and `Pipe1Config::line_removal` for the statistics lines that a sensor puts around the picture.
 - feat: stm32/dcmipp: `set_regions` draws the outlines of up to 8 regions of interest, on Pipe1 and Pipe2, and Pipe2 has `set_gamma_enable`.
+- feat: stm32/dcmipp: `Pipe1::start_streaming` writes frames into rings of up to 128 lines with line events, for an encoder that reads them as they come (`position`, `wait_position`).
 - fix: stm32/dcmipp: `capture()` doesn't write past the buffer. Pipe0 sets its dump limit to the buffer's length and gives the new `Error::BufferTooSmall` for a frame that didn't fit; Pipe1 and Pipe2 give it without starting when crop or downsize sets a frame height whose pitch times lines exceeds the buffer. All pipes assert the documented 16-byte alignment.
 - fix: stm32/dcmipp: a `capture()` whose future is dropped stops the pipe. Before, it went on writing the buffer after the caller got it back.
 - breaking: stm32/dcmipp: `ColorMatrix::clamp` is a `Clamp`, the range of the output: `Full`, `Rgb` or `Yuv`. As a `bool` it clamped R, G and B to the YUV ranges, and so did `ColorMatrix::IDENTITY`, which doesn't any more.

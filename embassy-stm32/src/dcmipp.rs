@@ -47,6 +47,7 @@
 use core::future::poll_fn;
 use core::marker::PhantomData;
 use core::mem::DropGuard;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::task::Poll;
 
 use embassy_hal_internal::PeripheralType;
@@ -72,7 +73,15 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
             });
             PIPE0_STATE.waker.wake();
         }
-        if sr.framef(1) || sr.ovrf(1) {
+        if P1_STREAM.on.load(Ordering::Relaxed) {
+            let sr = r.p1sr().read();
+            let flags = sr.0 & 0x87;
+            if flags != 0 {
+                r.p1fcr().write_value(crate::pac::dcmipp::regs::Fcr(flags));
+                P1_STREAM.note(sr);
+                PIPE1_STATE.waker.wake();
+            }
+        } else if sr.framef(1) || sr.ovrf(1) {
             r.p1ier().modify(|w| {
                 w.set_frameie(false);
                 w.set_ovrie(false);
@@ -104,6 +113,60 @@ impl State {
 static PIPE0_STATE: State = State::new();
 static PIPE1_STATE: State = State::new();
 static PIPE2_STATE: State = State::new();
+static P1_STREAM: Stream = Stream::new();
+
+/// The events of a stream of [`Pipe1::start_streaming`], noted by the interrupt handler.
+struct Stream {
+    on: AtomicBool,
+    frame: AtomicU32,
+    /// Line events of the frame, then the `DONE` and `OVERRUN` flags.
+    events: AtomicU32,
+}
+
+const DONE: u32 = 1 << 30;
+const OVERRUN: u32 = 1 << 31;
+
+impl Stream {
+    const fn new() -> Self {
+        Self {
+            on: AtomicBool::new(false),
+            frame: AtomicU32::new(0),
+            events: AtomicU32::new(0),
+        }
+    }
+
+    /// Note the flags of `sr`. With more than one, they happened in the order of the frame:
+    /// its start, line events, the end with a line event, and the overrun anywhere.
+    fn note(&self, sr: crate::pac::dcmipp::regs::Sr) {
+        // With the start of a frame, an end is that of the frame before, with its last line event:
+        // the interrupt was late by the sensor's vertical blanking. That frame is past now.
+        let end = sr.framef() && !sr.vsyncf();
+        if sr.vsyncf() {
+            self.events.store(0, Ordering::Relaxed);
+            self.frame.fetch_add(1, Ordering::Release);
+        }
+        // Only this handler writes: the count stays far below the flags.
+        if sr.linef() && (end || !sr.framef()) {
+            self.events.fetch_add(1, Ordering::Release);
+        }
+        let flags = if end { DONE } else { 0 } | if sr.ovrf() { OVERRUN } else { 0 };
+        if flags != 0 {
+            self.events.fetch_or(flags, Ordering::Release);
+        }
+    }
+
+    fn position(&self) -> StreamPosition {
+        critical_section::with(|_| {
+            let e = self.events.load(Ordering::Acquire);
+            StreamPosition {
+                frame: self.frame.load(Ordering::Acquire),
+                events: e & !(DONE | OVERRUN),
+                done: e & DONE != 0,
+                overrun: e & OVERRUN != 0,
+            }
+        })
+    }
+}
 
 /// DCMIPP error.
 #[derive(Debug, Eq, PartialEq, Copy, Clone)]
@@ -610,6 +673,21 @@ pub enum StatMode {
     Bins(StatBins),
 }
 
+/// Where a frame streamed by [`Pipe1::start_streaming`] is: frames start at their first
+/// line, and line events come every so many lines, and at the end of the frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct StreamPosition {
+    /// Frames started since the stream started: the first is 1.
+    pub frame: u32,
+    /// Line events of that frame.
+    pub events: u32,
+    /// The frame is complete.
+    pub done: bool,
+    /// The frame overran: the pipe dropped pixels.
+    pub overrun: bool,
+}
+
 /// Round half away from zero. `f32::round` isn't in `core` and a libm
 /// dependency for this single use isn't worth it.
 fn round_half_away_from_zero(v: f32) -> i32 {
@@ -1043,6 +1121,7 @@ impl<'d, T: Instance> Pipe1<'d, T> {
     /// Configure Pipe1: input, VC, output format, pitch, optional demosaic,
     /// optional crop, optional downsize. Leaves the pipe disabled.
     pub fn configure(&mut self, cfg: &Pipe1Config) {
+        self.end_streaming();
         let r = T::regs();
 
         apply_input_source(cfg.source, cfg.swap_rb);
@@ -1116,8 +1195,16 @@ impl<'d, T: Instance> Pipe1<'d, T> {
             w.set_format(crate::pac::dcmipp::vals::Ppformat::from_bits(cfg.output as u8));
             w.set_swaprb(cfg.swap_rb);
             w.set_dbm(false);
+            w.set_lmawe(false);
         });
         r.p1ppm0pr().modify(|w| w.set_pitch(cfg.pitch_bytes));
+        // The chroma of the semi-planar formats has the pitch of the luma, and U and V of
+        // the planar format half of it.
+        let pitch1 = match cfg.output {
+            PixelFormat::Yuv420Planar => cfg.pitch_bytes / 2,
+            _ => cfg.pitch_bytes,
+        };
+        r.p1ppm1pr().modify(|w| w.set_pitch(pitch1));
 
         self.dbm_enabled = false;
     }
@@ -1136,6 +1223,7 @@ impl<'d, T: Instance> Pipe1<'d, T> {
         if Self::frame_len().is_some_and(|len| buffer.len() < len) {
             return Err(Error::BufferTooSmall);
         }
+        self.end_streaming();
         let _dma_write = dcache::DmaWrite::new(&mut *buffer);
 
         r.p1ppcr().modify(|w| w.set_dbm(false));
@@ -1199,6 +1287,7 @@ impl<'d, T: Instance> Pipe1<'d, T> {
     ///
     /// [`stop`]: Self::stop
     pub unsafe fn start_continuous(&mut self, buf_a: *mut u8, buf_b: *mut u8) {
+        self.end_streaming();
         let r = T::regs();
         r.p1ppm0ar1().write(|w| w.set_m0a(buf_a as u32));
         r.p1ppm0ar2().write(|w| w.set_m0a(buf_b as u32));
@@ -1256,13 +1345,12 @@ impl<'d, T: Instance> Pipe1<'d, T> {
 
     /// Stop whatever capture is running on Pipe1.
     pub fn stop(&mut self) {
+        P1_STREAM.on.store(false, Ordering::Relaxed);
         let r = T::regs();
         r.p1fctcr().modify(|w| w.set_cptreq(false));
         r.p1fscr().modify(|w| w.set_pipen(false));
-        r.p1ier().modify(|w| {
-            w.set_frameie(false);
-            w.set_ovrie(false);
-        });
+        r.p1ier().write(|_| {});
+        r.p1ppcr().modify(|w| w.set_lmawe(false));
         self.dbm_enabled = false;
     }
 
@@ -1579,6 +1667,97 @@ impl<'d, T: Instance> Pipe1<'d, T> {
             w.set_clamp(m.clamp != Clamp::Full);
             w.set_type_(m.clamp == Clamp::Rgb);
         });
+    }
+
+    /// Stop a stream of [`start_streaming`](Self::start_streaming), if there is one, so that
+    /// another kind of capture can start.
+    fn end_streaming(&mut self) {
+        if P1_STREAM.on.load(Ordering::Relaxed) {
+            self.stop();
+        }
+    }
+
+    /// Start capturing continuously into rings of `wrap_lines` lines at `planes`: the first
+    /// plane, and the second of the semi-planar formats; not for the planar one. Each frame starts at the
+    /// start of the rings. A line event comes every `event_lines` lines, and at the end of the
+    /// frame: see [`wait_position`](Self::wait_position). Both counts are powers of two up to
+    /// 128.
+    ///
+    /// The planes take `wrap_lines` lines of the pitch, the chroma plane of YUV 4:2:0 half as
+    /// many. They must be 16-byte aligned.
+    ///
+    /// # Safety
+    ///
+    /// The rings must stay valid, and be left to the DCMIPP and its readers, until
+    /// [`stop`](Self::stop) is called. The D-cache maintenance of the rings is the caller's: none of
+    /// their lines may be dirty when the DCMIPP writes them, and the CPU must invalidate what it
+    /// reads.
+    pub unsafe fn start_streaming(&mut self, planes: [*mut u8; 2], wrap_lines: u16, event_lines: u16) {
+        let lines = |n: u16| {
+            assert!(n.is_power_of_two() && n <= 128);
+            crate::pac::dcmipp::vals::Lines::from_bits(n.trailing_zeros() as u8)
+        };
+        assert!(
+            planes.iter().all(|p| *p as usize % 16 == 0),
+            "DCMIPP buffers must be 16-byte aligned"
+        );
+        let r = T::regs();
+        assert!(
+            r.p1ppcr().read().format().to_bits() != PixelFormat::Yuv420Planar as u8,
+            "no streaming of the planar format, which has a third plane"
+        );
+        self.end_streaming();
+        r.p1ppm0ar1().write(|w| w.set_m0a(planes[0] as u32));
+        r.p1ppm1ar1().write(|w| w.set_m1a(planes[1] as u32));
+        r.p1ppcr().modify(|w| {
+            w.set_dbm(false);
+            w.set_lmawe(true);
+            w.set_lmawm(lines(wrap_lines));
+            w.set_linemult(lines(event_lines));
+        });
+        P1_STREAM.frame.store(0, Ordering::Relaxed);
+        P1_STREAM.events.store(0, Ordering::Relaxed);
+        r.p1fcr().write(|w| {
+            w.set_clinef(true);
+            w.set_cframef(true);
+            w.set_cvsyncf(true);
+            w.set_covrf(true);
+        });
+        // After the flags of the capture before are cleared.
+        P1_STREAM.on.store(true, Ordering::Release);
+        r.p1ier().write(|w| {
+            w.set_lineie(true);
+            w.set_frameie(true);
+            w.set_vsyncie(true);
+            w.set_ovrie(true);
+        });
+        r.p1fctcr().modify(|w| {
+            w.set_cptmode(false);
+            w.set_cptreq(true);
+        });
+        r.p1fscr().modify(|w| w.set_pipen(true));
+        self.dbm_enabled = false;
+    }
+
+    /// Where the stream of [`start_streaming`](Self::start_streaming) is.
+    pub fn position(&self) -> StreamPosition {
+        P1_STREAM.position()
+    }
+
+    /// Wait until the stream of [`start_streaming`](Self::start_streaming) has `events` line
+    /// events of `frame`, or the end of it, or is past it. Returns where it is.
+    pub async fn wait_position(&mut self, frame: u32, events: u32) -> StreamPosition {
+        poll_fn(|cx| {
+            PIPE1_STATE.waker.register(cx.waker());
+            let p = P1_STREAM.position();
+            let ahead = p.frame.wrapping_sub(frame) as i32;
+            if ahead > 0 || (ahead == 0 && (p.events >= events || p.done)) {
+                Poll::Ready(p)
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
     }
 }
 
