@@ -8,13 +8,34 @@
 //!   packet payload land in memory in 32-bit words. Good for DMA-ing Bayer
 //!   straight to CV/NN workloads, or for dumping ancillary data (embedded
 //!   lines, CSI headers).
-//! - **Pipe1** — the main pipe. ISP passthrough, optional Bayer demosaic,
-//!   optional crop, optional downsize, and a pixel packer with full format
-//!   support including multi-planar YUV.
+//! - **Pipe1** — the main pipe. An ISP, crop, downsize, and a pixel packer
+//!   with full format support including multi-planar YUV.
 //! - **Pipe2** — ancillary pipe, sharing Pipe1's ISP front end. Supports
 //!   crop + downsize and coplanar output formats only (single memory plane);
 //!   typical use is a low-resolution preview running alongside a Pipe1 full
 //!   frame.
+//!
+//! The ISP and the blocks after it, in the order the pixels go through them. All are off unless
+//! set up:
+//!
+//! | Block | Set up with | Pipe2 |
+//! |---|---|---|
+//! | Removal of lines | [`Pipe1Config::line_removal`] | shared |
+//! | Bad pixel removal | [`Pipe1::set_bad_pixel_removal`] | shared |
+//! | Input decimation | [`Pipe1Config::input_decimation`] | shared |
+//! | Black level | [`Pipe1::set_black_level`] | shared |
+//! | Exposure and white balance | [`Pipe1::set_exposure`] | shared |
+//! | Demosaicing | [`Pipe1Config::demosaic`], [`Pipe1::set_demosaic_filters`] | shared |
+//! | Colour matrix | [`Pipe1::set_color_matrix`] | shared |
+//! | Contrast | [`Pipe1::set_contrast`] | shared |
+//! | Crop, decimation, downsize | [`Pipe1Config`] | [`Pipe2Config`] |
+//! | Regions of interest | [`Pipe1::set_regions`] | [`Pipe2::set_regions`] |
+//! | Gamma | [`Pipe1::set_gamma_enable`] | [`Pipe2::set_gamma_enable`] |
+//! | RGB to YUV | [`Pipe1::set_yuv_conversion`] | none |
+//!
+//! [`Pipe1::set_statistics`] measures the frame before the black level or after the demosaicing.
+//! The setters can be called while streaming: they apply from the next frame, unless they say
+//! otherwise.
 //!
 //! The three pipes run concurrently. [`Dcmipp::new`] enables the peripheral
 //! clock and NVIC line once; [`Dcmipp::split`] hands out the three pipe
@@ -231,6 +252,64 @@ pub struct LineRemoval {
     pub first: u8,
     /// Lines to keep after those, 1 to 4094, or `None` for all the others.
     pub keep: Option<u16>,
+}
+
+/// The line width of the rectangles of [`Pipe1::set_regions`] and [`Pipe2::set_regions`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+#[repr(u8)]
+pub enum LineWidth {
+    /// 1 pixel.
+    Px1 = 0,
+    /// 2 pixels.
+    Px2 = 1,
+    /// 4 pixels.
+    Px4 = 2,
+    /// 8 pixels.
+    Px8 = 3,
+}
+
+/// A region of interest, see [`Pipe1::set_regions`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct Region {
+    /// The top left pixel of the outline, `(x, y)`. What's within the lines starts a line width
+    /// further.
+    pub origin: (u16, u16),
+    /// The size of what's within the lines, `(width, height)`.
+    pub size: (u16, u16),
+    /// The colour of the lines, `[R, G, B]`. The hardware has the 2 most significant bits of each:
+    /// 0, 85, 170 or 255.
+    pub color: [u8; 3],
+}
+
+/// Set up the ROIs of a pipe, whose registers are `ri` and `common`.
+fn set_regions(
+    ri: impl Fn(usize) -> crate::pac::dcmipp::Roi,
+    common: crate::pac::common::Reg<crate::pac::dcmipp::regs::Cmricr, crate::pac::common::RW>,
+    regions: &[Region],
+    width: LineWidth,
+) {
+    assert!(regions.len() <= 8);
+    for (n, region) in regions.iter().enumerate() {
+        ri(n).cr1().write(|w| {
+            w.set_hstart(region.origin.0 & 0x0FFF);
+            w.set_vstart(region.origin.1 & 0x0FFF);
+            w.set_clr(region.color[0] >> 6);
+            w.set_clg(region.color[1] >> 6);
+            w.set_clb(region.color[2] >> 6);
+        });
+        ri(n).cr2().write(|w| {
+            w.set_hsize(region.size.0 & 0x0FFF);
+            w.set_vsize(region.size.1 & 0x0FFF);
+        });
+    }
+    common.write(|w| {
+        w.set_roilsz(crate::pac::dcmipp::vals::Roilsz::from_bits(width as u8));
+        for n in 0..regions.len() {
+            w.set_roien(n, true);
+        }
+    });
 }
 
 /// The register of a decimation.
@@ -1451,6 +1530,14 @@ impl<'d, T: Instance> Pipe1<'d, T> {
         [0, 1, 2].map(|n| r.p1stsr(n).read().accu())
     }
 
+    /// Draw the outlines of up to 8 `regions` onto the picture, all with lines of `width`, or none
+    /// with an empty slice. In pixels of the output, after the crop and the downsize. The gamma and
+    /// the YUV conversion come after it: they change the colour of the lines.
+    pub fn set_regions(&mut self, regions: &[Region], width: LineWidth) {
+        let r = T::regs();
+        set_regions(|n| r.p1ri(n), r.p1cmricr(), regions, width);
+    }
+
     /// Convert RGB to YUV with `m` after the gamma, for the YUV output formats, or not with
     /// `None`. See [`ColorMatrix::RGB_TO_YUV601`] and the others.
     ///
@@ -1730,6 +1817,21 @@ impl<'d, T: Instance> Pipe2<'d, T> {
             w.set_ovrie(false);
         });
         self.dbm_enabled = false;
+    }
+
+    /// Enable / disable the pipe's gamma stage (a fixed sRGB-2.2 curve in
+    /// hardware — there is no programmable LUT). Applies at once, not from
+    /// the next frame.
+    pub fn set_gamma_enable(&mut self, enable: bool) {
+        T::regs().p2gmcr().write(|w| w.set_enable(enable));
+    }
+
+    /// Draw the outlines of up to 8 `regions` onto the picture, all with lines of `width`, or none
+    /// with an empty slice. In pixels of the output, after the crop and the downsize. The gamma comes
+    /// after it: it changes the colour of the lines.
+    pub fn set_regions(&mut self, regions: &[Region], width: LineWidth) {
+        let r = T::regs();
+        set_regions(|n| r.p2ri(n), r.p2cmricr(), regions, width);
     }
 }
 
