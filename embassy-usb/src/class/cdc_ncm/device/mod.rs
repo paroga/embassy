@@ -20,7 +20,7 @@
 use core::mem::MaybeUninit;
 
 use crate::control::{self, InResponse, OutResponse, Recipient, Request, RequestType};
-use crate::driver::{Driver, Endpoint, EndpointError, EndpointIn, EndpointOut};
+use crate::driver::{Driver, Endpoint, EndpointError, EndpointIn, EndpointOut, EndpointReader, EndpointWriter};
 use crate::types::{InterfaceNumber, StringIndex};
 use crate::{Builder, EndpointOptions, Handler, InterfaceHandler};
 
@@ -68,6 +68,12 @@ const REQ_SET_NTB_INPUT_SIZE: u8 = 0x86;
 const NCAP_ETH_PACKET_FILTER: u8 = 1 << 0;
 
 const NTB_MAX_SIZE: usize = 2048;
+/// The rings of the reader and the writer: two NTBs, so that the driver can receive or send one
+/// while the class works on the other, and a cache line to align them to.
+const RING_SIZE: usize = 2 * NTB_MAX_SIZE + 32;
+
+type Reader<'d, D> = <<D as Driver<'d>>::EndpointOut as EndpointOut>::Reader<'d>;
+type Writer<'d, D> = <<D as Driver<'d>>::EndpointIn as EndpointIn>::Writer<'d>;
 const SIG_NTH: u32 = 0x484d_434e;
 const SIG_NDP_NO_FCS: u32 = 0x304d_434e;
 const SIG_NDP_WITH_FCS: u32 = 0x314d_434e;
@@ -186,9 +192,10 @@ impl Config {
 pub struct State<'a> {
     control: MaybeUninit<Control<'a>>,
     shared: ControlShared,
-    /// The NTB the receiver reads, and the one the sender builds.
-    rx_ntb: [u8; NTB_MAX_SIZE],
-    tx_ntb: [u8; NTB_MAX_SIZE],
+    /// The rings that the NTBs are received into and sent from. With a driver that moves the
+    /// data by DMA, the `State` must be in memory that the DMA reaches.
+    rx_ring: [u8; RING_SIZE],
+    tx_ring: [u8; RING_SIZE],
 }
 
 impl<'a> Default for State<'a> {
@@ -203,8 +210,8 @@ impl<'a> State<'a> {
         Self {
             control: MaybeUninit::uninit(),
             shared: ControlShared::default(),
-            rx_ntb: [0; NTB_MAX_SIZE],
-            tx_ntb: [0; NTB_MAX_SIZE],
+            rx_ring: [0; RING_SIZE],
+            tx_ring: [0; RING_SIZE],
         }
     }
 }
@@ -336,11 +343,8 @@ pub struct CdcNcmClass<'d, D: Driver<'d>> {
     comm_if: InterfaceNumber,
     comm_ep: D::EndpointIn,
 
-    read_ep: D::EndpointOut,
-    write_ep: D::EndpointIn,
-
-    rx_ntb: &'d mut [u8; NTB_MAX_SIZE],
-    tx_ntb: &'d mut [u8; NTB_MAX_SIZE],
+    read_ep: Reader<'d, D>,
+    write_ep: Writer<'d, D>,
 
     _control: &'d ControlShared,
 }
@@ -420,8 +424,8 @@ impl<'d, D: Driver<'d>> CdcNcmClass<'d, D> {
         let State {
             control,
             shared,
-            rx_ntb,
-            tx_ntb,
+            rx_ring,
+            tx_ring,
         } = state;
         let shared = &*shared;
         let control = control.write(Control {
@@ -436,10 +440,8 @@ impl<'d, D: Driver<'d>> CdcNcmClass<'d, D> {
         CdcNcmClass {
             comm_if,
             comm_ep,
-            read_ep,
-            write_ep,
-            rx_ntb,
-            tx_ntb,
+            read_ep: read_ep.into_reader(rx_ring, NTB_MAX_SIZE),
+            write_ep: write_ep.into_writer(tx_ring),
             _control: shared,
         }
     }
@@ -451,14 +453,12 @@ impl<'d, D: Driver<'d>> CdcNcmClass<'d, D> {
         (
             Sender {
                 write_ep: self.write_ep,
-                ntb: self.tx_ntb,
                 seq: 0,
             },
             Receiver {
                 comm_if: self.comm_if,
                 comm_ep: self.comm_ep,
                 read_ep: self.read_ep,
-                ntb: self.rx_ntb,
             },
         )
     }
@@ -468,8 +468,7 @@ impl<'d, D: Driver<'d>> CdcNcmClass<'d, D> {
 ///
 /// You can obtain a `Sender` with [`CdcNcmClass::split`]
 pub struct Sender<'d, D: Driver<'d>> {
-    write_ep: D::EndpointIn,
-    ntb: &'d mut [u8; NTB_MAX_SIZE],
+    write_ep: Writer<'d, D>,
     seq: u16,
 }
 
@@ -499,16 +498,60 @@ impl<'d, D: Driver<'d>> Sender<'d, D> {
             ndp_term2: 0x00,
         };
 
-        // Send the NTB as one transfer: the driver can then move it in one go, and it ends with a
-        // short packet or a ZLP.
+        // Build the NTB where the driver sends it from, and send it as one transfer, which ends
+        // with a short packet or a ZLP.
         let len = OUT_HEADER_LEN + data.len();
-        let Some(ntb) = self.ntb.get_mut(..len) else {
+        if len > NTB_MAX_SIZE {
             return Err(EndpointError::BufferOverflow);
-        };
-        ntb[..OUT_HEADER_LEN].copy_from_slice(&header.to_le_bytes());
-        ntb[OUT_HEADER_LEN..].copy_from_slice(data);
-        self.write_ep.write_transfer(ntb, true).await
+        }
+        self.write_ep
+            .write_with(len, true, |ntb| {
+                ntb[..OUT_HEADER_LEN].copy_from_slice(&header.to_le_bytes());
+                ntb[OUT_HEADER_LEN..len].copy_from_slice(data);
+                len
+            })
+            .await
     }
+}
+
+/// The first datagram of `ntb`, or `None` if it has none or is malformed.
+fn datagram(ntb: &[u8]) -> Option<&[u8]> {
+    // Process NTB header (NTH)
+    let Some(nth) = ntb.get(..12) else {
+        warn!("Received too short NTB");
+        return None;
+    };
+    let sig = u32::from_le_bytes(nth[0..4].try_into().unwrap());
+    if sig != SIG_NTH {
+        warn!("Received bad NTH sig.");
+        return None;
+    }
+    let ndp_idx = u16::from_le_bytes(nth[10..12].try_into().unwrap()) as usize;
+
+    // Process NTB Datagram Pointer (NDP)
+    let Some(ndp) = ntb.get(ndp_idx..ndp_idx + 12) else {
+        warn!("NTH has an NDP pointer out of range.");
+        return None;
+    };
+    let sig = u32::from_le_bytes(ndp[0..4].try_into().unwrap());
+    if sig != SIG_NDP_NO_FCS && sig != SIG_NDP_WITH_FCS {
+        warn!("Received bad NDP sig.");
+        return None;
+    }
+    let datagram_index = u16::from_le_bytes(ndp[8..10].try_into().unwrap()) as usize;
+    let datagram_len = u16::from_le_bytes(ndp[10..12].try_into().unwrap()) as usize;
+
+    if datagram_index == 0 || datagram_len == 0 {
+        // empty, ignore. This is allowed by the spec, so don't warn.
+        return None;
+    }
+
+    // Process actual datagram, finally.
+    let datagram = ntb.get(datagram_index..datagram_index + datagram_len);
+    if datagram.is_none() {
+        warn!("NDP has a datagram pointer out of range.");
+    }
+    datagram
 }
 
 /// CDC NCM class packet receiver.
@@ -517,8 +560,7 @@ impl<'d, D: Driver<'d>> Sender<'d, D> {
 pub struct Receiver<'d, D: Driver<'d>> {
     comm_if: InterfaceNumber,
     comm_ep: D::EndpointIn,
-    read_ep: D::EndpointOut,
-    ntb: &'d mut [u8; NTB_MAX_SIZE],
+    read_ep: Reader<'d, D>,
 }
 
 impl<'d, D: Driver<'d>> Receiver<'d, D> {
@@ -526,55 +568,21 @@ impl<'d, D: Driver<'d>> Receiver<'d, D> {
     ///
     /// This waits until a packet is successfully received from the endpoint buffers.
     pub async fn read_packet(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError> {
-        // Retry loop
         loop {
-            // read NTB
-            let pos = self.read_ep.read_transfer(&mut self.ntb[..]).await?;
-
-            let ntb = &self.ntb[..pos];
-
-            // Process NTB header (NTH)
-            let Some(nth) = ntb.get(..12) else {
-                warn!("Received too short NTB");
-                continue;
-            };
-            let sig = u32::from_le_bytes(nth[0..4].try_into().unwrap());
-            if sig != SIG_NTH {
-                warn!("Received bad NTH sig.");
-                continue;
+            // The NTB stays in the reader's ring until it's cleared.
+            let ntb = self.read_ep.next().await?;
+            let len = datagram(ntb).and_then(|datagram| {
+                let Some(buf) = buf.get_mut(..datagram.len()) else {
+                    warn!("Received datagram longer than the buffer, dropped.");
+                    return None;
+                };
+                buf.copy_from_slice(datagram);
+                Some(datagram.len())
+            });
+            self.read_ep.clear(false);
+            if let Some(len) = len {
+                return Ok(len);
             }
-            let ndp_idx = u16::from_le_bytes(nth[10..12].try_into().unwrap()) as usize;
-
-            // Process NTB Datagram Pointer (NDP)
-            let Some(ndp) = ntb.get(ndp_idx..ndp_idx + 12) else {
-                warn!("NTH has an NDP pointer out of range.");
-                continue;
-            };
-            let sig = u32::from_le_bytes(ndp[0..4].try_into().unwrap());
-            if sig != SIG_NDP_NO_FCS && sig != SIG_NDP_WITH_FCS {
-                warn!("Received bad NDP sig.");
-                continue;
-            }
-            let datagram_index = u16::from_le_bytes(ndp[8..10].try_into().unwrap()) as usize;
-            let datagram_len = u16::from_le_bytes(ndp[10..12].try_into().unwrap()) as usize;
-
-            if datagram_index == 0 || datagram_len == 0 {
-                // empty, ignore. This is allowed by the spec, so don't warn.
-                continue;
-            }
-
-            // Process actual datagram, finally.
-            let Some(datagram) = ntb.get(datagram_index..datagram_index + datagram_len) else {
-                warn!("NDP has a datagram pointer out of range.");
-                continue;
-            };
-            let Some(buf) = buf.get_mut(..datagram_len) else {
-                warn!("Received datagram longer than the buffer, dropped.");
-                continue;
-            };
-            buf.copy_from_slice(datagram);
-
-            return Ok(datagram_len);
         }
     }
 
@@ -634,14 +642,12 @@ mod tests {
     fn network_connection_names_the_communication_interface() {
         // Communication interface 2 (its data interface would be 3), as in a composite device.
         let state = TestIo::default();
-        let (mut rx_ntb, mut tx_ntb) = ([0; NTB_MAX_SIZE], [0; NTB_MAX_SIZE]);
+        let (mut rx_ring, mut tx_ring) = ([0; RING_SIZE], [0; RING_SIZE]);
         let (_, mut receiver) = CdcNcmClass::<TestDriver> {
             comm_if: InterfaceNumber(2),
             comm_ep: TestEndpoint::new(&state, 0x81, EndpointType::Interrupt, 16),
-            read_ep: TestEndpoint::new(&state, 0x02, EndpointType::Bulk, 64),
-            write_ep: TestEndpoint::new(&state, 0x82, EndpointType::Bulk, 64),
-            rx_ntb: &mut rx_ntb,
-            tx_ntb: &mut tx_ntb,
+            read_ep: TestEndpoint::new(&state, 0x02, EndpointType::Bulk, 64).into_reader(&mut rx_ring, NTB_MAX_SIZE),
+            write_ep: TestEndpoint::new(&state, 0x82, EndpointType::Bulk, 64).into_writer(&mut tx_ring),
             _control: &ControlShared { mac_addr: [0; 6] },
         }
         .split();
@@ -718,10 +724,9 @@ mod tests {
     #[test]
     fn write_packet_sends_the_ntb_as_one_transfer() {
         let state = TestIo::default();
-        let mut ntb = [0; NTB_MAX_SIZE];
+        let mut ring = [0; RING_SIZE];
         let mut sender = Sender::<TestDriver> {
-            write_ep: TestEndpoint::new(&state, 0x82, EndpointType::Bulk, 64),
-            ntb: &mut ntb,
+            write_ep: TestEndpoint::new(&state, 0x82, EndpointType::Bulk, 64).into_writer(&mut ring),
             seq: 7,
         };
         let data: [u8; 100] = core::array::from_fn(|i| i as u8);
@@ -738,10 +743,9 @@ mod tests {
     #[test]
     fn write_packet_refuses_a_datagram_longer_than_the_ntb() {
         let state = TestIo::default();
-        let mut ntb = [0; NTB_MAX_SIZE];
+        let mut ring = [0; RING_SIZE];
         let mut sender = Sender::<TestDriver> {
-            write_ep: TestEndpoint::new(&state, 0x82, EndpointType::Bulk, 64),
-            ntb: &mut ntb,
+            write_ep: TestEndpoint::new(&state, 0x82, EndpointType::Bulk, 64).into_writer(&mut ring),
             seq: 0,
         };
         let data = [0; NTB_MAX_SIZE];
@@ -755,12 +759,11 @@ mod tests {
         for (ntb, len) in datagram_lens.map(ntb) {
             state.push_read(0x02, &ntb[..len]);
         }
-        let mut ntb = [0; NTB_MAX_SIZE];
+        let mut ring = [0; RING_SIZE];
         let mut receiver = Receiver::<TestDriver> {
             comm_if: InterfaceNumber(0),
             comm_ep: TestEndpoint::new(&state, 0x81, EndpointType::Interrupt, 16),
-            read_ep: TestEndpoint::new(&state, 0x02, EndpointType::Bulk, 64),
-            ntb: &mut ntb,
+            read_ep: TestEndpoint::new(&state, 0x02, EndpointType::Bulk, 64).into_reader(&mut ring, NTB_MAX_SIZE),
         };
         block_on(receiver.read_packet(buf))
     }
