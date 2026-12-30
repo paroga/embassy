@@ -217,18 +217,18 @@ impl ChannelGains {
     pub const IDENTITY: Self = Self { r: 1.0, g: 1.0, b: 1.0 };
 }
 
-/// 3×3 colour-conversion matrix with per-row offsets, programmed into
-/// the DCMIPP Pipe1 ISP via [`Pipe1::set_color_matrix`].
+/// 3×3 colour-conversion matrix with per-row offsets, for [`Pipe1::set_color_matrix`] and
+/// [`Pipe1::set_yuv_conversion`].
 ///
-/// Hardware applies `out = M · in + offset`, clamped to `[0, 255]`, or to
-/// the reduced range with [`clamp`](Self::clamp). Coefficients are encoded as 11-bit signed Q2.8
-/// (effective range `-4.0 ..= +3.996`, identity coefficient `1.0`);
-/// offsets are 10-bit signed integers (range `-512 ..= 511`) added to
-/// the matrix product before the clamp.
+/// Hardware applies `out = M · in + offset`, clamped to [`clamp`](Self::clamp). Coefficients are
+/// encoded as 11-bit signed Q2.8 (effective range `-4.0 ..= +3.996`, identity coefficient `1.0`);
+/// offsets are 10-bit signed integers (range `-512 ..= 511`) added to the matrix product.
 ///
-/// Typical use: write a colour-correction matrix derived from sensor
-/// characterisation against a Macbeth chart, plus zero offsets. For pass-through use
-/// [`ColorMatrix::IDENTITY`].
+/// The rows are the outputs and the columns the inputs, both in the order R, G, B. YUV is in that
+/// of the hardware: V (Cr), Y, U (Cb).
+///
+/// Typical use: write a colour-correction matrix derived from sensor characterisation against a
+/// Macbeth chart, plus zero offsets. For pass-through use [`ColorMatrix::IDENTITY`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct ColorMatrix {
@@ -239,10 +239,21 @@ pub struct ColorMatrix {
     /// Per-row offsets in 8-bit-output units, i.e. an offset of `+16.0`
     /// shifts the corresponding output channel up by 16/255.
     pub offsets: [f32; 3],
-    /// Clamp the output to the reduced range: `[16, 235]` for R, G and B in
-    /// [`Pipe1::set_color_matrix`], `[16, 235]` for Y and `[16, 240]` for U and V in
-    /// [`Pipe1::set_yuv_conversion`]. Without it the output is clamped to `[0, 255]`.
-    pub clamp: bool,
+    /// The range to clamp the output to.
+    pub clamp: Clamp,
+}
+
+/// The output range of a [`ColorMatrix`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum Clamp {
+    /// `[0, 255]`.
+    Full,
+    /// `[16, 235]`: limited range RGB.
+    Rgb,
+    /// `[16, 235]` for Y, the second row, and `[16, 240]` for V and U, the others: limited range
+    /// YUV.
+    Yuv,
 }
 
 impl ColorMatrix {
@@ -253,34 +264,94 @@ impl ColorMatrix {
     pub const IDENTITY: Self = Self {
         coeffs: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
         offsets: [0.0, 0.0, 0.0],
-        clamp: false,
+        clamp: Clamp::Full,
     };
 
-    /// RGB to BT.601 YUV, Y in `[16, 235]` and U, V in `[16, 240]`, for
-    /// [`Pipe1::set_yuv_conversion`]: the default of most video decoders.
-    pub const RGB_TO_YUV601: Self = Self::yuv([0.299, 0.587, 0.114]);
+    /// RGB to BT.601 YUV, Y in `[16, 235]` and U, V in `[16, 240]`: the default of most video
+    /// decoders.
+    pub const RGB_TO_YUV601: Self = Self::rgb_to_yuv(BT601, LIMITED);
 
-    /// RGB to BT.709 YUV, Y in `[16, 235]` and U, V in `[16, 240]`, for
-    /// [`Pipe1::set_yuv_conversion`].
-    pub const RGB_TO_YUV709: Self = Self::yuv([0.2126, 0.7152, 0.0722]);
+    /// RGB to BT.601 YUV in `[0, 255]`: what JPEG files hold.
+    pub const RGB_TO_YUV601_FULL: Self = Self::rgb_to_yuv(BT601, FULL);
 
-    /// RGB to YUV with the luma weights `k` of R, G and B, in the hardware's row order: V (Cr),
-    /// Y, U (Cb).
-    const fn yuv(k: [f32; 3]) -> Self {
+    /// RGB to BT.709 YUV, Y in `[16, 235]` and U, V in `[16, 240]`.
+    pub const RGB_TO_YUV709: Self = Self::rgb_to_yuv(BT709, LIMITED);
+
+    /// RGB to BT.709 YUV in `[0, 255]`.
+    pub const RGB_TO_YUV709_FULL: Self = Self::rgb_to_yuv(BT709, FULL);
+
+    /// The inverse of [`RGB_TO_YUV601`](Self::RGB_TO_YUV601): [`Pipe1::set_color_matrix`] makes
+    /// RGB of what a YUV sensor sends with it, which the blocks after it work on.
+    pub const YUV601_TO_RGB: Self = Self::yuv_to_rgb(BT601, LIMITED);
+
+    /// The inverse of [`RGB_TO_YUV601_FULL`](Self::RGB_TO_YUV601_FULL).
+    pub const YUV601_FULL_TO_RGB: Self = Self::yuv_to_rgb(BT601, FULL);
+
+    /// The inverse of [`RGB_TO_YUV709`](Self::RGB_TO_YUV709).
+    pub const YUV709_TO_RGB: Self = Self::yuv_to_rgb(BT709, LIMITED);
+
+    /// The inverse of [`RGB_TO_YUV709_FULL`](Self::RGB_TO_YUV709_FULL).
+    pub const YUV709_FULL_TO_RGB: Self = Self::yuv_to_rgb(BT709, FULL);
+
+    /// RGB to YUV with the luma weights `k` of R, G and B.
+    const fn rgb_to_yuv(k: [f32; 3], range: YuvRange) -> Self {
         let [kr, kg, kb] = k;
-        let (y, c) = (219.0 / 255.0, 224.0 / 255.0);
-        let (v, u) = (c / (2.0 * (1.0 - kr)), c / (2.0 * (1.0 - kb)));
+        let y = range.y;
+        let (v, u) = (range.c / (2.0 * (1.0 - kr)), range.c / (2.0 * (1.0 - kb)));
         Self {
             coeffs: [
                 [v * (1.0 - kr), -v * kg, -v * kb],
                 [y * kr, y * kg, y * kb],
                 [-u * kr, -u * kg, u * (1.0 - kb)],
             ],
-            offsets: [128.0, 16.0, 128.0],
-            clamp: true,
+            offsets: [128.0, range.y0, 128.0],
+            clamp: range.clamp,
+        }
+    }
+
+    /// YUV to RGB with the luma weights `k` of R, G and B.
+    const fn yuv_to_rgb(k: [f32; 3], range: YuvRange) -> Self {
+        let [kr, kg, kb] = k;
+        let y = 1.0 / range.y;
+        let (v, u) = (2.0 * (1.0 - kr) / range.c, 2.0 * (1.0 - kb) / range.c);
+        let (gv, gu) = (-v * kr / kg, -u * kb / kg);
+        let y0 = -y * range.y0;
+        Self {
+            coeffs: [[v, y, 0.0], [gv, y, gu], [0.0, y, u]],
+            offsets: [y0 - 128.0 * v, y0 - 128.0 * (gv + gu), y0 - 128.0 * u],
+            clamp: Clamp::Full,
         }
     }
 }
+
+/// The luma weights of R, G and B in ITU-R BT.601.
+const BT601: [f32; 3] = [0.299, 0.587, 0.114];
+/// The luma weights of R, G and B in ITU-R BT.709.
+const BT709: [f32; 3] = [0.2126, 0.7152, 0.0722];
+
+/// The range of YUV.
+struct YuvRange {
+    /// The span of Y, relative to that of RGB.
+    y: f32,
+    /// The span of U and V.
+    c: f32,
+    /// Black.
+    y0: f32,
+    clamp: Clamp,
+}
+
+const FULL: YuvRange = YuvRange {
+    y: 1.0,
+    c: 1.0,
+    y0: 0.0,
+    clamp: Clamp::Full,
+};
+const LIMITED: YuvRange = YuvRange {
+    y: 219.0 / 255.0,
+    c: 224.0 / 255.0,
+    y0: 16.0,
+    clamp: Clamp::Yuv,
+};
 
 /// A gain of R, G and B for [`Pipe1::set_exposure`]: 1.0 keeps a component as it is.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1055,8 +1126,8 @@ impl<'d, T: Instance> Pipe1<'d, T> {
 
     /// Program the full 3×3 colour-conversion matrix and enable it.
     ///
-    /// Hardware applies `out = M · in + offset`, clamped to `[0, 255]`, or
-    /// to `[16, 235]` with [`ColorMatrix::clamp`]. Coefficients are encoded in 11-bit signed Q2.8
+    /// Hardware applies `out = M · in + offset`, clamped to
+    /// [`ColorMatrix::clamp`]. Coefficients are encoded in 11-bit signed Q2.8
     /// (range `-4.0 ..= +3.996`); offsets are 10-bit signed integers
     /// (range `-512 ..= 511`) added to the matrix product.
     ///
@@ -1095,9 +1166,8 @@ impl<'d, T: Instance> Pipe1<'d, T> {
         });
         r.p1cccr().write(|w| {
             w.set_enable(true);
-            w.set_clamp(m.clamp);
-            // R, G and B to [16, 235] when clamped, else [0, 255].
-            w.set_type_(true);
+            w.set_clamp(m.clamp != Clamp::Full);
+            w.set_type_(m.clamp == Clamp::Rgb);
         });
     }
 
@@ -1290,8 +1360,9 @@ impl<'d, T: Instance> Pipe1<'d, T> {
     }
 
     /// Convert RGB to YUV with `m` after the gamma, for the YUV output formats, or not with
-    /// `None`. See [`ColorMatrix::RGB_TO_YUV601`] and [`ColorMatrix::RGB_TO_YUV709`]. Its rows
-    /// make V (Cr), Y and U (Cb), in that order.
+    /// `None`. See [`ColorMatrix::RGB_TO_YUV601`] and the others.
+    ///
+    /// Turning it on or off applies from the next frame, but another matrix while it's on at once.
     pub fn set_yuv_conversion(&mut self, m: Option<ColorMatrix>) {
         let r = T::regs();
         let Some(m) = m else {
@@ -1326,9 +1397,8 @@ impl<'d, T: Instance> Pipe1<'d, T> {
         });
         r.p1yuvcr().write(|w| {
             w.set_enable(true);
-            w.set_clamp(m.clamp);
-            // Y to [16, 235], U and V to [16, 240] when clamped.
-            w.set_type_(false);
+            w.set_clamp(m.clamp != Clamp::Full);
+            w.set_type_(m.clamp == Clamp::Rgb);
         });
     }
 }
@@ -1602,4 +1672,83 @@ foreach_interrupt! {
             type Interrupt = crate::interrupt::typelevel::$irq;
         }
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The matrices, in 256ths, are the examples of RM0486, table 349.
+    #[test]
+    fn matrices() {
+        let regs = |m: ColorMatrix| {
+            let c = m.coeffs.map(|row| row.map(|v| round_half_away_from_zero(v * 256.0)));
+            let o = m.offsets.map(round_half_away_from_zero);
+            [0, 1, 2].map(|n| [c[n][0], c[n][1], c[n][2], o[n]])
+        };
+        for (m, expected) in [
+            (
+                ColorMatrix::RGB_TO_YUV601,
+                [[112, -94, -18, 128], [66, 129, 25, 16], [-38, -74, 112, 128]],
+            ),
+            (
+                ColorMatrix::RGB_TO_YUV709,
+                [[112, -102, -10, 128], [47, 157, 16, 16], [-26, -87, 112, 128]],
+            ),
+            (
+                ColorMatrix::YUV601_TO_RGB,
+                [[409, 298, 0, -223], [-208, 298, -100, 135], [0, 298, 517, -277]],
+            ),
+            (
+                ColorMatrix::YUV709_TO_RGB,
+                [[459, 298, 0, -248], [-137, 298, -55, 77], [0, 298, 541, -289]],
+            ),
+        ] {
+            for (row, expected) in regs(m).iter().zip(expected) {
+                for (v, e) in row.iter().zip(expected) {
+                    assert!(v.abs_diff(e) <= 1, "{row:?} for {expected:?}");
+                }
+            }
+        }
+    }
+
+    /// RGB to YUV and back is where it started.
+    #[test]
+    fn inverse_matrices() {
+        for (to, from) in [
+            (ColorMatrix::RGB_TO_YUV601, ColorMatrix::YUV601_TO_RGB),
+            (ColorMatrix::RGB_TO_YUV601_FULL, ColorMatrix::YUV601_FULL_TO_RGB),
+            (ColorMatrix::RGB_TO_YUV709, ColorMatrix::YUV709_TO_RGB),
+            (ColorMatrix::RGB_TO_YUV709_FULL, ColorMatrix::YUV709_FULL_TO_RGB),
+        ] {
+            let apply = |m: ColorMatrix, p: [f32; 3]| {
+                [0, 1, 2].map(|n| (0..3).map(|i| m.coeffs[n][i] * p[i]).sum::<f32>() + m.offsets[n])
+            };
+            for p in [[0.0, 0.0, 0.0], [255.0, 255.0, 255.0], [200.0, 30.0, 90.0]] {
+                let back = apply(from, apply(to, p));
+                assert!(
+                    back.iter().zip(p).all(|(a, b)| (a - b).abs() < 0.01),
+                    "{back:?} for {p:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn exposure_gains() {
+        for (gain, expected) in [
+            (0.0, (0, 0)),
+            (1.0, (128, 0)),
+            (1.99, (255, 0)),
+            (2.0, (128, 1)),
+            // The examples of RM0486.
+            (2.5, (160, 1)),
+            (6.4, (205, 2)),
+            (255.0, (255, 7)),
+            (1000.0, (255, 7)),
+            (-1.0, (0, 0)),
+        ] {
+            assert_eq!(exposure_gain(gain), expected, "{gain}");
+        }
+    }
 }

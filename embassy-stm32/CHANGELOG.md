@@ -15,9 +15,10 @@ D-cache:
 DCMIPP:
 - breaking: stm32/dcmipp: `capture()` takes the frame buffer as `&mut [u8]` instead of a raw pointer.
 - feat: stm32/dcmipp: Pipe1 ISP blocks: bad pixel removal, black level, exposure / white balance gains, demosaicing filters, contrast curve, statistics, and RGB to YUV conversion (`ColorMatrix::RGB_TO_YUV601`, `RGB_TO_YUV709`).
+- feat: stm32/dcmipp: `ColorMatrix` constants for full range YUV (`RGB_TO_YUV601_FULL`, `RGB_TO_YUV709_FULL`) and from YUV to RGB (`YUV601_TO_RGB` and others), for sensors that send YUV.
 - fix: stm32/dcmipp: `capture()` doesn't write past the buffer. Pipe0 sets its dump limit to the buffer's length and gives the new `Error::BufferTooSmall` for a frame that didn't fit; Pipe1 and Pipe2 give it without starting when crop or downsize sets a frame height whose pitch times lines exceeds the buffer. All pipes assert the documented 16-byte alignment.
 - fix: stm32/dcmipp: a `capture()` whose future is dropped stops the pipe. Before, it went on writing the buffer after the caller got it back.
-- fix: stm32/dcmipp: `ColorMatrix::clamp` clamps R, G and B to [16, 235] (it used the YUV ranges), and `ColorMatrix::IDENTITY` no longer clamps.
+- breaking: stm32/dcmipp: `ColorMatrix::clamp` is a `Clamp`, the range of the output: `Full`, `Rgb` or `Yuv`. As a `bool` it clamped R, G and B to the YUV ranges, and so did `ColorMatrix::IDENTITY`, which doesn't any more.
 
 Executor:
 - fix: stm32/executor: `InterruptExecutor::spawner()` no longer returns a spawner for an uninitialized executor when called while `start()` runs, for example from a higher-priority interrupt.
