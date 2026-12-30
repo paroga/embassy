@@ -27,6 +27,8 @@ pub const VC_INPUT_TERMINAL: u8 = 0x02;
 pub const VC_OUTPUT_TERMINAL: u8 = 0x03;
 /// VideoControl descriptor subtype: processing unit.
 pub const VC_PROCESSING_UNIT: u8 = 0x05;
+/// VideoControl descriptor subtype: extension unit.
+pub const VC_EXTENSION_UNIT: u8 = 0x06;
 
 /// VideoStreaming descriptor subtype: input header.
 pub const VS_INPUT_HEADER: u8 = 0x01;

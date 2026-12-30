@@ -11,6 +11,8 @@
 //!   sharpness, gamma, gain, white balance, backlight, power line frequency)
 //! - Camera Terminal controls ([`CameraControls`]: auto-exposure mode, exposure time, focus,
 //!   auto-focus, zoom)
+//! - A vendor-specific Extension Unit ([`ExtensionUnit`]): controls of the camera's own, which
+//!   the host's software knows by the unit's GUID
 //! - Method 2 still image capture ([`StillConfig`], [`Camera::take_still_trigger`],
 //!   [`Camera::write_still_frame`])
 //! - Bulk streaming transport ([`Config::bulk`] / [`StreamTransport::Bulk`])
@@ -35,7 +37,7 @@ use super::{
     PU_HUE_AUTO_CONTROL, PU_HUE_CONTROL, PU_POWER_LINE_FREQUENCY_CONTROL, PU_SATURATION_CONTROL, PU_SHARPNESS_CONTROL,
     PU_WHITE_BALANCE_TEMPERATURE_AUTO_CONTROL, PU_WHITE_BALANCE_TEMPERATURE_CONTROL, SC_VIDEO_INTERFACE_COLLECTION,
     SC_VIDEOCONTROL, SC_VIDEOSTREAMING, SET_CUR, STILL_CONTROL_LEN, STREAM_CONTROL_LEN, StreamControl, TT_STREAMING,
-    USB_CLASS_VIDEO, VC_HEADER, VC_INPUT_TERMINAL, VC_OUTPUT_TERMINAL, VC_PROCESSING_UNIT,
+    USB_CLASS_VIDEO, VC_EXTENSION_UNIT, VC_HEADER, VC_INPUT_TERMINAL, VC_OUTPUT_TERMINAL, VC_PROCESSING_UNIT,
     VC_REQUEST_ERROR_CODE_CONTROL, VS_COMMIT_CONTROL, VS_FORMAT_FRAME_BASED, VS_FORMAT_MJPEG, VS_FORMAT_UNCOMPRESSED,
     VS_FRAME_FRAME_BASED, VS_FRAME_MJPEG, VS_FRAME_UNCOMPRESSED, VS_INPUT_HEADER, VS_PROBE_CONTROL,
     VS_STILL_COMMIT_CONTROL, VS_STILL_IMAGE_FRAME, VS_STILL_IMAGE_TRIGGER_CONTROL, VS_STILL_PROBE_CONTROL, u16_at,
@@ -454,6 +456,93 @@ impl ControlValues {
     }
 }
 
+/// The most controls an [`ExtensionUnit`] has.
+pub const MAX_EXTENSION_CONTROLS: usize = 64;
+
+/// One control of an [`ExtensionUnit`]: an unsigned little-endian value of `len` bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct ExtensionControl {
+    /// Length of the value in bytes: 1, 2 or 4 (`GET_LEN`).
+    pub len: u8,
+    /// Range, step and default of the value, which must fit into `len` bytes.
+    pub range: ControlRange<u32>,
+    /// Whether only the camera sets it, with [`Camera::set_extension_value`]: the host can
+    /// only read it, and does not cache it.
+    pub read_only: bool,
+}
+
+impl ExtensionControl {
+    /// A control that the host sets and reads.
+    pub const fn new(len: u8, range: ControlRange<u32>) -> Self {
+        Self {
+            len,
+            range,
+            read_only: false,
+        }
+    }
+
+    /// A control that the camera sets and the host reads, such as a status.
+    pub const fn read_only(len: u8, range: ControlRange<u32>) -> Self {
+        Self {
+            len,
+            range,
+            read_only: true,
+        }
+    }
+
+    fn assert_valid(&self) {
+        assert!(
+            matches!(self.len, 1 | 2 | 4),
+            "extension controls are 1, 2 or 4 bytes long"
+        );
+        let r = self.range;
+        assert!(
+            r.min <= r.def && r.def <= r.max,
+            "the default of an extension control must be in its range"
+        );
+        assert!(
+            self.len == 4 || r.max >> (8 * self.len) == 0,
+            "the range of an extension control must fit into its length"
+        );
+    }
+}
+
+/// A vendor-specific Extension Unit (`VC_EXTENSION_UNIT`) [UVC 1.5 3.7.2.7], between the camera
+/// terminal, or the Processing Unit, and the streaming output terminal. The host's software
+/// knows its controls by `guid` and their number, the control selector: the first is 1. On
+/// Linux, the `UVCIOC_CTRL_QUERY` ioctl of `uvcvideo` reads and sets them.
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct ExtensionUnit<'d> {
+    /// `guidExtensionCode`, as it is in the descriptor: the first three fields of the GUID's
+    /// text form little-endian.
+    pub guid: [u8; 16],
+    /// The controls, one to [`MAX_EXTENSION_CONTROLS`].
+    pub controls: &'d [ExtensionControl],
+}
+
+impl<'d> ExtensionUnit<'d> {
+    /// An Extension Unit with `controls`, which the host knows by `guid`.
+    pub const fn new(guid: [u8; 16], controls: &'d [ExtensionControl]) -> Self {
+        Self { guid, controls }
+    }
+
+    /// The control of `selector`.
+    fn control(&self, selector: u8) -> Option<&ExtensionControl> {
+        self.controls.get(usize::from(selector).checked_sub(1)?)
+    }
+
+    /// Defaults of the controls.
+    fn defaults(&self) -> [u32; MAX_EXTENSION_CONTROLS] {
+        let mut values = [0; MAX_EXTENSION_CONTROLS];
+        for (v, c) in values.iter_mut().zip(self.controls) {
+            *v = c.range.def;
+        }
+        values
+    }
+}
+
 /// Resolution offered for UVC Method 2 still image capture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -570,6 +659,8 @@ pub struct Config<'d> {
     pub processing_controls: ProcessingControls,
     /// Optional Camera Terminal (`ITT_CAMERA`) controls.
     pub camera_controls: CameraControls,
+    /// Optional vendor-specific Extension Unit.
+    pub extension_unit: Option<ExtensionUnit<'d>>,
     /// Optional Method 2 still image capture configuration.
     pub still: Option<StillConfig<'d>>,
     /// Optional device clock for `SCR` timestamps. Without it, the camera reports a 48 MHz
@@ -597,6 +688,7 @@ impl<'d> Config<'d> {
             transport,
             processing_controls: ProcessingControls::none(),
             camera_controls: CameraControls::none(),
+            extension_unit: None,
             still: None,
             clock: None,
         }
@@ -619,6 +711,12 @@ impl<'d> Config<'d> {
     /// Configures Camera Terminal (`ITT_CAMERA`) controls.
     pub const fn with_camera_controls(mut self, controls: CameraControls) -> Self {
         self.camera_controls = controls;
+        self
+    }
+
+    /// Adds a vendor-specific [`ExtensionUnit`].
+    pub const fn with_extension_unit(mut self, unit: ExtensionUnit<'d>) -> Self {
+        self.extension_unit = Some(unit);
         self
     }
 
@@ -692,6 +790,7 @@ struct Catalog<'d> {
     transport: StreamTransport,
     processing_controls: ProcessingControls,
     camera_controls: CameraControls,
+    extension_unit: Option<ExtensionUnit<'d>>,
     still: Option<StillConfig<'d>>,
     clock_frequency: u32,
 }
@@ -814,19 +913,31 @@ impl<'d> Catalog<'d> {
         self.still_control_for(format_index, frame_index, compression_index)
     }
 
-    const fn output_terminal_id(&self) -> u8 {
-        if self.processing_controls.is_any_enabled() {
-            3
-        } else {
-            2
-        }
-    }
-
-    const fn output_source_id(&self) -> u8 {
+    /// The unit before the Extension Unit, or before the output terminal without one.
+    const fn last_unit_id(&self) -> u8 {
         if self.processing_controls.is_any_enabled() {
             PROCESSING_UNIT_ID
         } else {
             INPUT_TERMINAL_ID
+        }
+    }
+
+    /// The Extension Unit's ID, after the units before it.
+    const fn extension_unit_id(&self) -> Option<u8> {
+        match self.extension_unit {
+            Some(_) => Some(self.last_unit_id() + 1),
+            None => None,
+        }
+    }
+
+    const fn output_terminal_id(&self) -> u8 {
+        self.output_source_id() + 1
+    }
+
+    const fn output_source_id(&self) -> u8 {
+        match self.extension_unit_id() {
+            Some(id) => id,
+            None => self.last_unit_id(),
         }
     }
 }
@@ -842,6 +953,11 @@ struct Inner {
     streaming: bool,
     controls: ControlValues,
     controls_changed: bool,
+    /// Values of the Extension Unit's controls, from selector 1.
+    extension_values: [u32; MAX_EXTENSION_CONTROLS],
+    /// The Extension Unit's controls the host set since the camera last asked: bit `n - 1`
+    /// for selector `n`.
+    extension_changed: u64,
     vc_error_code: u8,
 }
 
@@ -864,12 +980,39 @@ impl<'d> Shared<'d> {
         self.inner.lock(|cell| cell.get())
     }
 
+    /// `values`, with the controls that the host sets at their defaults.
+    fn extension_defaults(&self, mut values: [u32; MAX_EXTENSION_CONTROLS]) -> [u32; MAX_EXTENSION_CONTROLS] {
+        if let Some(unit) = self.catalog.extension_unit {
+            for (v, c) in values.iter_mut().zip(unit.controls) {
+                if !c.read_only {
+                    *v = c.range.def;
+                }
+            }
+        }
+        values
+    }
+
+    /// The Extension Unit's controls that the host sets, as in `Inner::extension_changed`.
+    fn extension_writable(&self) -> u64 {
+        let Some(unit) = self.catalog.extension_unit else {
+            return 0;
+        };
+        let mut bits = 0;
+        for (i, c) in unit.controls.iter().enumerate() {
+            if !c.read_only {
+                bits |= 1 << i;
+            }
+        }
+        bits
+    }
+
     fn restore_defaults(&self) {
         let default = self.catalog.default_control();
         let default_still = self.catalog.default_still_control();
         let default_controls =
             ControlValues::from_config(&self.catalog.processing_controls, &self.catalog.camera_controls);
         self.inner.lock(|cell| {
+            let old = cell.get();
             cell.set(Inner {
                 probe: default,
                 commit: default,
@@ -879,6 +1022,9 @@ impl<'d> Shared<'d> {
                 streaming: false,
                 controls: default_controls,
                 controls_changed: false,
+                // The camera's own values stay, and the host's go back to their defaults.
+                extension_values: self.extension_defaults(old.extension_values),
+                extension_changed: old.extension_changed | self.extension_writable(),
                 vc_error_code: ERR_NO_ERROR,
             })
         });
@@ -1152,7 +1298,36 @@ impl<'d> Control<'d> {
             return Some(InResponse::Rejected);
         }
 
-        let query = if entity_id == INPUT_TERMINAL_ID {
+        let query = if Some(entity_id) == self.shared.catalog.extension_unit_id() {
+            let unit = self.shared.catalog.extension_unit.unwrap();
+            match unit.control(selector) {
+                None => ControlQuery::UnsupportedControl,
+                Some(c) => {
+                    let len = usize::from(c.len);
+                    let r = c.range;
+                    match req.request {
+                        GET_CUR => ControlQuery::Value {
+                            len,
+                            raw: inner.extension_values[usize::from(selector) - 1],
+                        },
+                        GET_MIN => ControlQuery::Value { len, raw: r.min },
+                        GET_MAX => ControlQuery::Value { len, raw: r.max },
+                        GET_RES => ControlQuery::Value { len, raw: r.res },
+                        GET_DEF => ControlQuery::Value { len, raw: r.def },
+                        GET_LEN => ControlQuery::Value {
+                            len: 2,
+                            raw: u32::from(c.len),
+                        },
+                        // GET only, and changes by itself (autoupdate), or GET and SET.
+                        GET_INFO => ControlQuery::Value {
+                            len: 1,
+                            raw: if c.read_only { 0b1001 } else { 0b11 },
+                        },
+                        _ => ControlQuery::UnsupportedRequest,
+                    }
+                }
+            }
+        } else if entity_id == INPUT_TERMINAL_ID {
             let ct = self.shared.catalog.camera_controls;
             match selector {
                 CT_AE_MODE_CONTROL => match ct.ae_mode {
@@ -1308,6 +1483,31 @@ impl<'d> Control<'d> {
         self.apply_vc_update(|c| apply(c, v))
     }
 
+    fn set_extension(&self, selector: u8, data: &[u8]) -> OutResponse {
+        let unit = self.shared.catalog.extension_unit.unwrap();
+        let Some(c) = unit.control(selector) else {
+            self.set_vc_error(ERR_INVALID_CONTROL);
+            return OutResponse::Rejected;
+        };
+        if c.read_only || data.len() != usize::from(c.len) {
+            self.set_vc_error(ERR_INVALID_REQUEST);
+            return OutResponse::Rejected;
+        }
+        let mut raw = [0; 4];
+        raw[..data.len()].copy_from_slice(data);
+        let v = u32::from_le_bytes(raw);
+        if v < c.range.min || v > c.range.max {
+            self.set_vc_error(ERR_OUT_OF_RANGE);
+            return OutResponse::Rejected;
+        }
+        self.shared.update(|inner| {
+            inner.extension_values[usize::from(selector) - 1] = v;
+            inner.extension_changed |= 1 << (selector - 1);
+            inner.vc_error_code = ERR_NO_ERROR;
+        });
+        OutResponse::Accepted
+    }
+
     fn handle_vc_set(&mut self, req: Request, data: &[u8]) -> Option<OutResponse> {
         if req.request != SET_CUR {
             self.set_vc_error(ERR_INVALID_REQUEST);
@@ -1315,6 +1515,10 @@ impl<'d> Control<'d> {
         }
         let entity_id = (req.index >> 8) as u8;
         let selector = (req.value >> 8) as u8;
+
+        if Some(entity_id) == self.shared.catalog.extension_unit_id() {
+            return Some(self.set_extension(selector, data));
+        }
 
         if entity_id == INPUT_TERMINAL_ID {
             let ct = self.shared.catalog.camera_controls;
@@ -1477,6 +1681,7 @@ impl<'d, D: Driver<'d>> Camera<'d, D> {
             transport,
             processing_controls,
             camera_controls,
+            extension_unit,
             still,
             clock,
         } = config;
@@ -1492,6 +1697,14 @@ impl<'d, D: Driver<'d>> Camera<'d, D> {
                 "between one and 255 frames per format"
             );
             format.frames.iter().for_each(Frame::assert_valid);
+        }
+        if let Some(unit) = extension_unit {
+            assert!(
+                (1..=MAX_EXTENSION_CONTROLS).contains(&unit.controls.len()),
+                "between one and {} extension controls",
+                MAX_EXTENSION_CONTROLS
+            );
+            unit.controls.iter().for_each(ExtensionControl::assert_valid);
         }
         if let Some(still_cfg) = still {
             assert!(
@@ -1529,13 +1742,15 @@ impl<'d, D: Driver<'d>> Camera<'d, D> {
             transport,
             processing_controls,
             camera_controls,
+            extension_unit,
             still,
             clock_frequency: clock.map_or(CLOCK_FREQUENCY_HZ, |c| c.frequency),
         };
 
         let mut func = builder.function(USB_CLASS_VIDEO, SC_VIDEO_INTERFACE_COLLECTION, PC_PROTOCOL_15);
 
-        // Video control interface: Camera Input Terminal -> [Processing Unit] -> Streaming Output Terminal.
+        // Video control interface: Camera Input Terminal -> [Processing Unit] -> [Extension Unit]
+        // -> Streaming Output Terminal.
         let mut vc = func.interface();
         let vc_number = vc.interface_number();
         let vs_number = InterfaceNumber::new(vc_number.0 + 1);
@@ -1546,6 +1761,12 @@ impl<'d, D: Driver<'d>> Camera<'d, D> {
                 alt.descriptor(CS_INTERFACE, &camera_input_terminal(&camera_controls));
                 if processing_controls.is_any_enabled() {
                     alt.descriptor(CS_INTERFACE, &processing_unit(&processing_controls));
+                }
+                if let (Some(unit), Some(id)) = (extension_unit, catalog.extension_unit_id()) {
+                    alt.descriptor(
+                        CS_INTERFACE,
+                        &extension_unit_descriptor(&unit, id, catalog.last_unit_id()),
+                    );
                 }
                 alt.descriptor(
                     CS_INTERFACE,
@@ -1636,6 +1857,8 @@ impl<'d, D: Driver<'d>> Camera<'d, D> {
                 streaming: false,
                 controls: ControlValues::from_config(&processing_controls, &camera_controls),
                 controls_changed: false,
+                extension_values: extension_unit.map_or([0; MAX_EXTENSION_CONTROLS], |u| u.defaults()),
+                extension_changed: 0,
                 vc_error_code: ERR_NO_ERROR,
             })),
             changed: Signal::new(),
@@ -1682,6 +1905,32 @@ impl<'d, D: Driver<'d>> Camera<'d, D> {
             }
         });
         updated
+    }
+
+    /// The value of the [`ExtensionUnit`]'s control `selector`, from 1, if it has one.
+    pub fn extension_value(&self, selector: u8) -> Option<u32> {
+        self.shared.catalog.extension_unit?.control(selector)?;
+        Some(self.shared.get().extension_values[usize::from(selector) - 1])
+    }
+
+    /// Set the [`ExtensionUnit`]'s control `selector`, from 1, to `value`, which the host reads:
+    /// for a [`read_only`](ExtensionControl::read_only) control, such as a status. Does nothing
+    /// if it has no such control.
+    pub fn set_extension_value(&self, selector: u8, value: u32) {
+        if self.extension_value(selector).is_some() {
+            self.shared
+                .update(|inner| inner.extension_values[usize::from(selector) - 1] = value);
+        }
+    }
+
+    /// The [`ExtensionUnit`]'s controls that the host set since the last call, or that went
+    /// back to their defaults on a reset: bit `n - 1` for selector `n`. Their values are in
+    /// [`extension_value`](Self::extension_value).
+    pub fn take_extension_changed(&self) -> u64 {
+        let mut changed = 0;
+        self.shared
+            .update(|inner| changed = core::mem::take(&mut inner.extension_changed));
+        changed
     }
 
     /// Returns and clears the committed [`StillSettings`] if the host triggered a Method 2
@@ -1953,6 +2202,21 @@ fn processing_unit(controls: &ProcessingControls) -> [u8; 11] {
     d
 }
 
+fn extension_unit_descriptor(unit: &ExtensionUnit, unit_id: u8, source_id: u8) -> [u8; 31] {
+    let mut d = [0; 31];
+    d[0] = VC_EXTENSION_UNIT;
+    d[1] = unit_id;
+    d[2..18].copy_from_slice(&unit.guid);
+    d[18] = unit.controls.len() as u8; // bNumControls
+    d[19] = 1; // bNrInPins
+    d[20] = source_id; // baSourceID(1)
+    d[21] = 8; // bControlSize
+    // bmControls: selectors 1 to n.
+    d[22..30].copy_from_slice(&(u64::MAX >> (64 - unit.controls.len())).to_le_bytes());
+    // iExtension: none.
+    d
+}
+
 fn streaming_output_terminal(terminal_id: u8, source_id: u8) -> [u8; 7] {
     let mut d = [0; 7];
     d[0] = VC_OUTPUT_TERMINAL;
@@ -2090,6 +2354,7 @@ mod tests {
         transport: StreamTransport::Isochronous,
         processing_controls: ProcessingControls::none(),
         camera_controls: CameraControls::none(),
+        extension_unit: None,
         still: None,
         clock_frequency: CLOCK_FREQUENCY_HZ,
     };
@@ -2100,6 +2365,9 @@ mod tests {
         assert_eq!(2 + camera_input_terminal(&CameraControls::none()).len(), 18);
         assert_eq!(2 + processing_unit(&ProcessingControls::none()).len(), 13);
         assert_eq!(2 + streaming_output_terminal(2, 1).len(), 9);
+        let unit = ExtensionUnit::new([0; 16], &XU_CONTROLS);
+        // 24 + p + n, with one input pin and eight bytes of bmControls.
+        assert_eq!(2 + extension_unit_descriptor(&unit, 3, 2).len(), 33);
         assert_eq!(2 + vs_input_header(2, 0x81, 2, false).len(), 13 + 2);
     }
 
@@ -2455,6 +2723,7 @@ mod tests {
                 exposure_time_abs: Some(ControlRange::new(10, 1000, 1, 100)),
                 ..CameraControls::none()
             },
+            extension_unit: None,
             still: Some(StillConfig::new(&STILL_SIZES, &STILL_COMP)),
             clock_frequency: CLOCK_FREQUENCY_HZ,
         };
@@ -2469,6 +2738,8 @@ mod tests {
                 streaming: false,
                 controls: ControlValues::from_config(&catalog.processing_controls, &catalog.camera_controls),
                 controls_changed: false,
+                extension_values: [0; MAX_EXTENSION_CONTROLS],
+                extension_changed: 0,
                 vc_error_code: ERR_NO_ERROR,
             })),
             changed: Signal::new(),
@@ -2565,6 +2836,151 @@ mod tests {
             Some(OutResponse::Accepted)
         ));
         assert!(shared.get().still_trigger_pending);
+    }
+
+    const XU_GUID: [u8; 16] = [
+        0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+    ];
+    const XU_CONTROLS: [ExtensionControl; 3] = [
+        ExtensionControl::new(4, ControlRange::new(1000, 50_000, 1, 24_000)),
+        ExtensionControl::new(1, ControlRange::new(0, 51, 1, 0)),
+        ExtensionControl::read_only(1, ControlRange::new(0, 51, 1, 0)),
+    ];
+
+    #[test]
+    fn extension_unit_descriptor_after_processing_unit() {
+        let driver = TestDriver::default().reserve(0x81);
+        let mut config_buf = [0u8; 512];
+        let mut control_buf = [0u8; 64];
+        let mut state = State::new();
+        let cfg = Config::new(&FORMATS, UsbDeviceSpeed::Full)
+            .with_processing_controls(ProcessingControls {
+                brightness: Some(ControlRange::new(-64, 64, 1, 0)),
+                ..ProcessingControls::none()
+            })
+            .with_extension_unit(ExtensionUnit::new(XU_GUID, &XU_CONTROLS));
+        {
+            let mut builder = Builder::new(
+                driver,
+                crate::Config::new(0x1234, 0x5678),
+                &mut config_buf,
+                &mut [],
+                &mut [],
+                &mut control_buf,
+            );
+            let camera = Camera::new(&mut builder, &mut state, cfg);
+            assert_eq!(camera.extension_value(1), Some(24_000));
+            assert_eq!(camera.extension_value(4), None);
+            camera.set_extension_value(3, 30);
+            assert_eq!(camera.extension_value(3), Some(30));
+            assert_eq!(camera.take_extension_changed(), 0);
+            let _ = builder.build();
+        }
+
+        let all = descriptors(&config_buf);
+        let vc: std::vec::Vec<_> = all[3..].iter().take_while(|d| d[1] == CS_INTERFACE).collect();
+        assert_eq!(vc.len(), 5);
+        assert_eq!(u16_at(&vc[0], 5) as usize, vc.iter().map(|d| d.len()).sum::<usize>());
+        let xu = vc[3];
+        assert_eq!((xu[0], xu[2], xu[3]), (33, VC_EXTENSION_UNIT, 3));
+        assert_eq!(&xu[4..20], &XU_GUID);
+        // bNumControls, bNrInPins, baSourceID, bControlSize, bmControls, iExtension.
+        assert_eq!(
+            &xu[20..33],
+            &[3, 1, PROCESSING_UNIT_ID, 8, 0b111, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!((vc[4][2], vc[4][3], vc[4][7]), (VC_OUTPUT_TERMINAL, 4, 3));
+        let vs0 = &all[3 + vc.len()..];
+        // bTerminalLink of the VideoStreaming input header.
+        assert_eq!(vs0[1][8], 4);
+    }
+
+    #[test]
+    fn extension_unit_requests() {
+        let unit = ExtensionUnit::new(XU_GUID, &XU_CONTROLS);
+        let catalog = Catalog {
+            extension_unit: Some(unit),
+            ..CATALOG
+        };
+        // No Processing Unit: the Extension Unit takes its ID.
+        assert_eq!(catalog.extension_unit_id(), Some(2));
+        assert_eq!((catalog.output_source_id(), catalog.output_terminal_id()), (2, 3));
+        let shared = Shared {
+            catalog,
+            inner: CriticalSectionMutex::new(Cell::new(Inner {
+                probe: catalog.default_control(),
+                commit: catalog.default_control(),
+                still_probe: catalog.default_still_control(),
+                still_commit: catalog.default_still_control(),
+                still_trigger_pending: false,
+                streaming: false,
+                controls: ControlValues::default(),
+                controls_changed: false,
+                extension_values: unit.defaults(),
+                extension_changed: 0,
+                vc_error_code: ERR_NO_ERROR,
+            })),
+            changed: Signal::new(),
+        };
+        let mut control = Control {
+            shared: &shared,
+            video_control: InterfaceNumber(0),
+            video_streaming: InterfaceNumber(1),
+        };
+        use crate::driver::Direction;
+        let req = |direction, request, selector: u8, length| Request {
+            direction,
+            request_type: RequestType::Class,
+            recipient: Recipient::Interface,
+            request,
+            value: (selector as u16) << 8,
+            index: 2 << 8,
+            length,
+        };
+        let mut buf = [0u8; 64];
+        let mut get = |control: &mut Control, request, selector, length| -> Option<std::vec::Vec<u8>> {
+            match control.control_in(req(Direction::In, request, selector, length), &mut buf) {
+                Some(InResponse::Accepted(b)) => Some(b.to_vec()),
+                _ => None,
+            }
+        };
+        assert_eq!(get(&mut control, GET_LEN, 1, 2), Some(std::vec![4, 0]));
+        assert_eq!(get(&mut control, GET_LEN, 2, 2), Some(std::vec![1, 0]));
+        assert_eq!(get(&mut control, GET_INFO, 1, 1), Some(std::vec![0b11]));
+        assert_eq!(get(&mut control, GET_INFO, 3, 1), Some(std::vec![0b1001]));
+        assert_eq!(get(&mut control, GET_CUR, 1, 4), Some(24_000u32.to_le_bytes().to_vec()));
+        assert_eq!(get(&mut control, GET_MAX, 1, 4), Some(50_000u32.to_le_bytes().to_vec()));
+        assert_eq!(get(&mut control, GET_MAX, 2, 1), Some(std::vec![51]));
+        assert_eq!(get(&mut control, GET_CUR, 4, 1), None);
+
+        let set = |control: &mut Control, selector, data: &[u8]| {
+            matches!(
+                control.control_out(req(Direction::Out, SET_CUR, selector, data.len() as u16), data),
+                Some(OutResponse::Accepted)
+            )
+        };
+        assert!(set(&mut control, 1, &8000u32.to_le_bytes()));
+        assert!(set(&mut control, 2, &[30]));
+        assert_eq!(shared.get().extension_values[..3], [8000, 30, 0]);
+        assert_eq!(shared.get().extension_changed, 0b011);
+        // Out of range, the wrong length, read-only, no such control.
+        assert!(!set(&mut control, 1, &60_000u32.to_le_bytes()));
+        assert_eq!(shared.get().vc_error_code, ERR_OUT_OF_RANGE);
+        assert!(!set(&mut control, 2, &[30, 0]));
+        assert!(!set(&mut control, 3, &[30]));
+        assert_eq!(shared.get().vc_error_code, ERR_INVALID_REQUEST);
+        assert!(!set(&mut control, 4, &[1]));
+        assert_eq!(shared.get().vc_error_code, ERR_INVALID_CONTROL);
+
+        // A reset: the host's controls go back to their defaults, and count as changed; the
+        // camera's stay.
+        shared.update(|inner| {
+            inner.extension_changed = 0;
+            inner.extension_values[2] = 33;
+        });
+        control.reset();
+        assert_eq!(shared.get().extension_values[..3], [24_000, 0, 33]);
+        assert_eq!(shared.get().extension_changed, 0b011);
     }
 
     #[test]
