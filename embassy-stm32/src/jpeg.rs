@@ -70,6 +70,8 @@ const BURST_WORDS: usize = FIFO_WORDS;
 /// Words per output linked-list item: the largest multiple of an 8×8 block
 /// (64 bytes) that fits the 16-bit block size.
 const CHUNK_WORDS: usize = 0xFFFF / 64 * 16;
+/// Parts an image may be split into for [`Jpeg::decode_parts`] and [`Jpeg::encode_parts`].
+pub const MAX_PARTS: usize = 4;
 
 /// Words of the staged stream header, see [`Stage`].
 const STAGE_WORDS: usize = 320;
@@ -408,6 +410,17 @@ impl<'d, T: Instance> Jpeg<'d, T, Async> {
     /// `cfg.image()` and must be 4-byte aligned. Returns the number of bytes
     /// written to `dst`.
     pub async fn encode(&mut self, src: &[u8], cfg: &EncodeConfig, dst: &mut [u8]) -> Result<usize, Error> {
+        self.encode_parts(&[src], cfg, dst).await
+    }
+
+    /// [`encode`](Jpeg::encode) an MCU-ordered image that is split over several
+    /// buffers, for an image that no single RAM block holds.
+    ///
+    /// The parts follow each other in the image, and together hold
+    /// [`ImageInfo::mcu_buffer_len`] bytes. Each must be 4-byte aligned and hold
+    /// whole MCUs ([`ImageInfo::mcu_len`] bytes each), all but the last an even number of them
+    /// for grayscale and 4:4:4. At most [`MAX_PARTS`].
+    pub async fn encode_parts(&mut self, src: &[&[u8]], cfg: &EncodeConfig, dst: &mut [u8]) -> Result<usize, Error> {
         validate_encode(src, cfg)?;
         let header_len = emit_jfif_header(cfg, dst)?;
         let (payload_at, payload) = payload_words(dst, header_len, BURST_WORDS)?;
@@ -415,17 +428,22 @@ impl<'d, T: Instance> Jpeg<'d, T, Async> {
         configure_encode::<T>(cfg);
         let _stop = StopOnDrop::<T>::new();
 
-        let src_words = words(src);
-        dcache::clean_raw_parts(src.as_ptr(), src.len());
+        for part in src {
+            dcache::clean_raw_parts(part.as_ptr(), part.len());
+        }
         dcache::clean_invalidate_raw_parts(payload.as_ptr() as *const u8, payload.len() * 4);
         T::regs().jpeg_confr0().write(|w| w.set_start(true));
 
         let step = input_step(&cfg.image()) / 4;
+        let indma = &mut self.indma;
         let input = async {
-            write_input::<T>(&mut self.indma, src_words, step).await;
+            for part in src {
+                write_input::<T>(indma, words(part), step).await;
+            }
             core::future::pending::<()>().await
         };
-        let output = read_output::<T>(&mut self.outdma, payload);
+        let mut out = [payload];
+        let output = read_output::<T>(&mut self.outdma, &mut out);
         let words = match select(output, input).await {
             Either::First(r) => r?,
             Either::Second(()) => unreachable!(),
@@ -459,14 +477,27 @@ impl<'d, T: Instance> Jpeg<'d, T, Async> {
     /// On damaged entropy-coded data the codec may never signal the end: use a
     /// timeout for input that isn't trusted. Dropping the future stops the codec.
     pub async fn decode(&mut self, src: &[u8], dst: &mut [u8]) -> Result<ImageInfo, Error> {
+        self.decode_parts(src, &mut [dst]).await
+    }
+
+    /// [`decode`](Jpeg::decode) into an MCU-ordered image that is split over
+    /// several buffers, for an image that no single RAM block holds.
+    ///
+    /// The image fills the parts in order. Each part must be 4-byte aligned, and all but the one
+    /// that the image ends in a multiple of 32 bytes; together they must hold at least
+    /// [`ImageInfo::mcu_buffer_len`] bytes. At most [`MAX_PARTS`]. To encode the
+    /// image again with [`encode_parts`](Jpeg::encode_parts), size the parts as that needs.
+    pub async fn decode_parts(&mut self, src: &[u8], dst: &mut [&mut [u8]]) -> Result<ImageInfo, Error> {
         let header = parse_header(src)?;
         let info = header.info;
-        let out = decode_dst(dst, &info)?;
+        let mut out = decode_dst(dst, &info)?;
 
         let stage = stage_header(src, &header)?;
         let body = words(&src[stage.src_at..]);
         let tail: heapless::Vec<u32, 2> = tail_words(&src[stage.src_at + body.len() * 4..]).collect();
-        dcache::clean_invalidate_raw_parts(out.as_ptr() as *const u8, out.len() * 4);
+        for part in out.iter() {
+            dcache::clean_invalidate_raw_parts(part.as_ptr() as *const u8, part.len() * 4);
+        }
 
         start_decode::<T>(&info, true);
         let _stop = StopOnDrop::<T>::new();
@@ -478,7 +509,7 @@ impl<'d, T: Instance> Jpeg<'d, T, Async> {
             }
             core::future::pending::<()>().await;
         };
-        let output = read_output::<T>(&mut self.outdma, out);
+        let output = read_output::<T>(&mut self.outdma, &mut out);
         let words = match select(output, input).await {
             // More output than the header's size.
             Either::First(Err(Error::OutputTooSmall)) => return Err(Error::InvalidData),
@@ -493,7 +524,7 @@ impl<'d, T: Instance, M: Mode> Jpeg<'d, T, M> {
     /// Blocking variant of [`encode`](Jpeg::encode) — drives the codec FIFOs
     /// with the CPU. Available in both [`Async`] and [`Blocking`] modes.
     pub fn encode_blocking(&mut self, src: &[u8], cfg: &EncodeConfig, dst: &mut [u8]) -> Result<usize, Error> {
-        validate_encode(src, cfg)?;
+        validate_encode(&[src], cfg)?;
         let header_len = emit_jfif_header(cfg, dst)?;
         let (payload_at, payload) = payload_words(dst, header_len, 1)?;
 
@@ -511,7 +542,9 @@ impl<'d, T: Instance, M: Mode> Jpeg<'d, T, M> {
     pub fn decode_blocking(&mut self, src: &[u8], dst: &mut [u8]) -> Result<ImageInfo, Error> {
         let header = parse_header(src)?;
         let info = header.info;
-        let out = decode_dst(dst, &info)?;
+        let mut parts = [dst];
+        let mut out = decode_dst(&mut parts, &info)?;
+        let out = out.pop().ok_or(Error::InvalidConfig)?;
 
         let stage = stage_header(src, &header)?;
         let mut input = stage.words[..stage.len]
@@ -738,17 +771,17 @@ async fn write_input<T: Instance>(dma: &mut ChannelAndRequest<'_>, src: &[u32], 
     }
 }
 
-/// Move the codec output into `dst` with DMA until the end of conversion.
-/// Returns the number of words written, or [`Error::OutputTooSmall`] if the
-/// codec has more.
+/// Move the codec output into `dst`, the parts one after the other, with DMA
+/// until the end of conversion. Returns the number of words written, or
+/// [`Error::OutputTooSmall`] if the codec has more.
 ///
 /// One linked-list transfer covers all of `dst`: the codec doesn't raise its
 /// request again for a transfer started after the previous one ended, unless
 /// ODMAEN is cleared and set between them, as [`read_output_row`] does.
 ///
 /// `dst` must be cleaned from the D-cache before; it is invalidated here.
-async fn read_output<T: Instance>(dma: &mut ChannelAndRequest<'_>, dst: &mut [u32]) -> Result<usize, Error> {
-    let start = dst.as_ptr() as usize;
+async fn read_output<T: Instance>(dma: &mut ChannelAndRequest<'_>, dst: &mut [&mut [u32]]) -> Result<usize, Error> {
+    let total: usize = dst.iter().map(|p| p.len()).sum();
     let mut chain = Chain::new();
     chain.read::<T>(dma.request, dst)?;
     // The DMA fetches the items from memory.
@@ -761,23 +794,42 @@ async fn read_output<T: Instance>(dma: &mut ChannelAndRequest<'_>, dst: &mut [u3
     match r {
         Either::First(()) => {
             drop(xfer);
-            dcache::written_raw_parts(start as *const u8, dst.len() * 4);
+            for part in dst.iter() {
+                dcache::written_raw_parts(part.as_ptr() as *const u8, part.len() * 4);
+            }
             // `dst` is full: fine if the codec ends without more output.
             let sr = wait_eoc_or_output::<T>(true).await;
             if sr.ofnef() {
                 Err(Error::OutputTooSmall)
             } else {
-                Ok(dst.len())
+                Ok(total)
             }
         }
         Either::Second(_) => {
             // The codec is done, and its FIFO may hold less than a burst: read
             // the rest with the CPU, once the DMA has stopped.
-            let done = stop_output(&mut xfer, dar).map_or(dst.len(), |at| (at - start) / 4);
+            let at = stop_output(&mut xfer, dar);
             drop(xfer);
+            // The words before the destination address, over all parts.
+            let mut done = 0;
+            for part in dst.iter() {
+                let start = part.as_ptr() as usize;
+                if let Some(at) = at
+                    && (start..=start + part.len() * 4).contains(&at)
+                {
+                    done += (at - start) / 4;
+                    break;
+                }
+                done += part.len();
+            }
             // Before the CPU writes the rest.
-            dcache::written_raw_parts(start as *const u8, done * 4);
-            drain_output::<T>(dst, done)
+            let mut left = done;
+            for part in dst.iter() {
+                let n = left.min(part.len());
+                dcache::written_raw_parts(part.as_ptr() as *const u8, n * 4);
+                left -= n;
+            }
+            drain_output_parts::<T>(dst, done)
         }
     }
 }
@@ -815,11 +867,11 @@ impl Chain {
         Self(Table::new([LinearItem::default(); MAX_ITEMS]))
     }
 
-    /// Items reading the output FIFO into `dst`.
-    fn read<T: Instance>(&mut self, request: crate::dma::Request, dst: &mut [u32]) -> Result<(), Error> {
+    /// Items reading the output FIFO into the parts of `dst`, one after the other.
+    fn read<T: Instance>(&mut self, request: crate::dma::Request, dst: &mut [&mut [u32]]) -> Result<(), Error> {
         let burst: u8 = dma_options().burst_length.into();
         let mut n = 0;
-        for c in dst.chunks_mut(CHUNK_WORDS) {
+        for c in dst.iter_mut().flat_map(|p| p.chunks_mut(CHUNK_WORDS)) {
             let mut item = unsafe { LinearItem::new_read(request, dor_ptr::<T>(), c, ItemConfig::default()) };
             let tr1 = &mut item.item.tr1;
             tr1.set_sbl_1(burst);
@@ -844,6 +896,28 @@ fn drain_output<T: Instance>(dst: &mut [u32], mut done: usize) -> Result<usize, 
     let regs = T::regs();
     while regs.jpeg_sr().read().ofnef() {
         let slot = dst.get_mut(done).ok_or(Error::OutputTooSmall)?;
+        *slot = regs.jpeg_dor().read().dataout();
+        done += 1;
+    }
+    Ok(done)
+}
+
+/// [`drain_output`] into the parts of `dst`, `done` words of which are written.
+fn drain_output_parts<T: Instance>(dst: &mut [&mut [u32]], mut done: usize) -> Result<usize, Error> {
+    let regs = T::regs();
+    while regs.jpeg_sr().read().ofnef() {
+        let mut at = done;
+        let slot = dst
+            .iter_mut()
+            .find_map(|p| {
+                if at < p.len() {
+                    Some(&mut p[at])
+                } else {
+                    at -= p.len();
+                    None
+                }
+            })
+            .ok_or(Error::OutputTooSmall)?;
         *slot = regs.jpeg_dor().read().dataout();
         done += 1;
     }
@@ -885,11 +959,20 @@ fn run_blocking<T: Instance>(mut input: impl FnMut() -> Option<u32>, dst: &mut [
     }
 }
 
-fn validate_encode(src: &[u8], cfg: &EncodeConfig) -> Result<(), Error> {
+fn validate_encode(src: &[&[u8]], cfg: &EncodeConfig) -> Result<(), Error> {
     if cfg.width == 0 || cfg.height == 0 || !(1..=100).contains(&cfg.quality) {
         return Err(Error::InvalidConfig);
     }
-    if src.len() != cfg.image().mcu_buffer_len() || !(src.as_ptr() as usize).is_multiple_of(4) {
+    cfg.image().check_len()?;
+    let step = input_step(&cfg.image());
+    let len: usize = src.iter().map(|p| p.len()).sum();
+    if src.is_empty()
+        || src.len() > MAX_PARTS
+        || len != cfg.image().mcu_buffer_len()
+        || src.iter().any(|p| !(p.as_ptr() as usize).is_multiple_of(4))
+        // The last holds whole MCUs if the others do.
+        || src[..src.len() - 1].iter().any(|p| !p.len().is_multiple_of(step))
+    {
         return Err(Error::InvalidConfig);
     }
     Ok(())
@@ -914,12 +997,30 @@ fn finish_encode(dst: &mut [u8], header_len: usize, payload_at: usize, payload_l
     end + 2
 }
 
-fn decode_dst<'a>(dst: &'a mut [u8], info: &ImageInfo) -> Result<&'a mut [u32], Error> {
-    if !(dst.as_ptr() as usize).is_multiple_of(4) {
-        return Err(Error::InvalidConfig);
+/// The words of `dst` the image of `info` takes: the parts in order, the last
+/// one cut to size.
+fn decode_dst<'a>(
+    dst: &'a mut [&mut [u8]],
+    info: &ImageInfo,
+) -> Result<heapless::Vec<&'a mut [u32], MAX_PARTS>, Error> {
+    let mut out = heapless::Vec::new();
+    let mut left = info.mcu_buffer_len();
+    if dst.iter().map(|p| p.len()).sum::<usize>() < left {
+        return Err(Error::OutputTooSmall);
     }
-    let dst = dst.get_mut(..info.mcu_buffer_len()).ok_or(Error::OutputTooSmall)?;
-    Ok(words_mut(dst))
+    for part in dst.iter_mut() {
+        if left == 0 {
+            break;
+        }
+        let n = left.min(part.len());
+        left -= n;
+        // Whole bursts, but at the end: the codec stalls after a part of one.
+        if !(part.as_ptr() as usize).is_multiple_of(4) || (left > 0 && !n.is_multiple_of(BURST_WORDS * 4)) {
+            return Err(Error::InvalidConfig);
+        }
+        out.push(words_mut(&mut part[..n])).map_err(|_| Error::InvalidConfig)?;
+    }
+    Ok(out)
 }
 
 /// Check that the codec produced the whole image the header describes.
