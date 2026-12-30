@@ -1270,6 +1270,18 @@ impl<'d> Endpoint<'d, Out> {
 }
 
 impl<'d> driver::EndpointOut for Endpoint<'d, Out> {
+    type Reader<'r>
+        = driver::EndpointRequestReader<'r, Self>
+    where
+        Self: 'r;
+
+    fn into_reader<'r>(self, ring: &'r mut [u8], max_len: usize) -> Self::Reader<'r>
+    where
+        Self: 'r,
+    {
+        driver::EndpointRequestReader::new(self, ring, max_len)
+    }
+
     async fn read_transfer(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError> {
         let i = self.info.addr.index();
         assert!(i != 0);
@@ -1376,6 +1388,18 @@ impl<'d> Endpoint<'d, In> {
 }
 
 impl<'d> driver::EndpointIn for Endpoint<'d, In> {
+    type Writer<'r>
+        = driver::EndpointRequestWriter<'r, Self>
+    where
+        Self: 'r;
+
+    fn into_writer<'r>(self, ring: &'r mut [u8]) -> Self::Writer<'r>
+    where
+        Self: 'r,
+    {
+        driver::EndpointRequestWriter::new(self, ring)
+    }
+
     async fn write_transfer(&mut self, buf: &[u8], needs_zlp: bool) -> Result<(), EndpointError> {
         let i = self.info.addr.index();
         assert!(i != 0);

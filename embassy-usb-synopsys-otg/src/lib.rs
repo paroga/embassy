@@ -11,6 +11,7 @@
 mod dcache;
 mod fmt;
 mod shared_raw_mutex;
+mod stream;
 
 use core::cell::UnsafeCell;
 use core::cmp::min;
@@ -31,6 +32,7 @@ use embassy_usb_driver::{
 
 use crate::fmt::Bytes;
 pub use crate::shared_raw_mutex::SharedRawMutex;
+pub use crate::stream::{OtgReader, OtgWriter};
 
 pub mod otg_v1;
 
@@ -371,6 +373,7 @@ fn on_out_dma_interrupt<M: SharedRawMutex>(r: Otg, state: &State<'_, M>, ep_num:
         } else {
             error!("ep_out buffer overflow index={}", ep_num);
         }
+        ep.out_armed.store(false, Ordering::Release);
 
         if ep_num == 0 {
             // The core writes a SETUP to memory only while EP0 OUT is enabled, and the software
@@ -437,7 +440,9 @@ fn arm_out_regs(r: Otg, ep: &EpState, index: usize, dma: bool, len: u32, packets
             r.doepdma(index).write_value((base + cap) as u32);
         } else {
             r.doepdma(index).write_value(base as u32);
+            ep.out_dma_addr.store(base as u32, Ordering::Relaxed);
             ep.out_dma_len.store(len, Ordering::Relaxed);
+            ep.out_armed.store(true, Ordering::Release);
         }
     }
     r.doeptsiz(index).modify(|w| {
@@ -454,6 +459,25 @@ fn arm_out_regs(r: Otg, ep: &EpState, index: usize, dma: bool, len: u32, packets
         } else {
             w.set_snak(true);
         }
+    });
+}
+
+/// Arms OUT endpoint `index`, not EP0, in DMA mode for a transfer of `packets` packets, `len`
+/// bytes, to `addr`, and enables it.
+///
+/// Call with [`State::mutex`] held.
+fn arm_out_dma_at(r: Otg, ep: &EpState, index: usize, addr: usize, len: u32, packets: u16) {
+    r.doepdma(index).write_value(addr as u32);
+    ep.out_dma_addr.store(addr as u32, Ordering::Relaxed);
+    ep.out_dma_len.store(len, Ordering::Relaxed);
+    ep.out_armed.store(true, Ordering::Release);
+    r.doeptsiz(index).modify(|w| {
+        w.set_xfrsiz(len);
+        w.set_pktcnt(packets);
+    });
+    r.doepctl(index).modify(|w| {
+        w.set_epena(true);
+        w.set_cnak(true);
     });
 }
 
@@ -529,8 +553,11 @@ struct EpState {
     out_size: AtomicU16,
     /// DMA mode: bytes in `out_buffer`. EP0 OUT has [`EP0_SETUP_AREA`] after them.
     out_buffer_cap: UnsafeCell<usize>,
-    /// DMA mode: the size of the OUT transfer armed last.
+    /// DMA mode: the size of the OUT transfer armed last, and where the core writes it.
     out_dma_len: AtomicU32,
+    out_dma_addr: AtomicU32,
+    /// DMA mode: the OUT endpoint is armed, and `out_size` doesn't have what it received yet.
+    out_armed: AtomicBool,
     /// DMA mode: the bytes of `out_buffer[..out_size]` that reads have taken.
     out_read: AtomicU16,
     /// DMA mode: the size of the transfers to arm, from the buffer of the last read.
@@ -838,6 +865,8 @@ where
                     out_size: AtomicU16::new(EP_OUT_BUFFER_EMPTY),
                     out_buffer_cap: UnsafeCell::new(0),
                     out_dma_len: AtomicU32::new(0),
+                    out_dma_addr: AtomicU32::new(0),
+                    out_armed: AtomicBool::new(false),
                     out_read: AtomicU16::new(0),
                     out_arm_len: AtomicU32::new(0),
                     in_buffer: UnsafeCell::new(0 as _),
@@ -2030,6 +2059,7 @@ where
         st.cp_state.setup_pending.store(false, Ordering::Release);
         for ep in st.ep_states {
             ep.out_size.store(EP_OUT_BUFFER_EMPTY, Ordering::Release);
+            ep.out_armed.store(false, Ordering::Release);
         }
 
         // Configure IN endpoints
@@ -2130,6 +2160,7 @@ where
 
             st.ep_states[i].in_enabled.store(false, Ordering::Release);
             st.ep_states[i].out_enabled.store(false, Ordering::Release);
+            st.ep_states[i].out_armed.store(false, Ordering::Release);
             // Wake the futures that wait on these endpoints, so that they report `Disabled`.
             st.ep_states[i].in_waker.wake();
             st.ep_states[i].out_waker.wake();
@@ -2155,6 +2186,7 @@ where
             for ep in self.instance.state.ep_states {
                 ep.in_enabled.store(false, Ordering::Release);
                 ep.out_enabled.store(false, Ordering::Release);
+                ep.out_armed.store(false, Ordering::Release);
                 // Wake the futures that wait on these endpoints, so that they report `Disabled`.
                 // If the software does not wake them, they wait for data that cannot come.
                 ep.in_waker.wake();
@@ -2253,13 +2285,18 @@ where
                 // Cancel a transfer that is active. This step is not in the critical section
                 // below, because the interrupt handler must run for the global OUT NAK to
                 // become effective. Refer to [`abort_out_endpoint`].
-                if !enabled && regs.doepctl(ep_addr.index()).read().epena() {
+                // Also when it's enabled again without a disable: it is armed anew below.
+                let restart = !enabled || ep_addr.index() != 0;
+                if restart && regs.doepctl(ep_addr.index()).read().epena() {
                     abort_out_endpoint(regs, ep_addr.index());
+                }
+                if restart {
+                    st.ep_states[ep_addr.index()].out_armed.store(false, Ordering::Release);
                 }
 
                 st.mutex.lock(|| {
-                    // Drop a packet received before the endpoint was disabled.
-                    if !enabled {
+                    // Drop a packet received before.
+                    if restart {
                         st.ep_states[ep_addr.index()]
                             .out_size
                             .store(EP_OUT_BUFFER_EMPTY, Ordering::Release);
@@ -2693,6 +2730,7 @@ where
             && self.regs.doepctl(index).read().epena()
         {
             abort_out_endpoint(self.regs, index);
+            self.state.out_armed.store(false, Ordering::Release);
             if self.state.out_size.load(Ordering::Acquire) == EP_OUT_BUFFER_EMPTY {
                 let armed = self.state.out_dma_len.load(Ordering::Relaxed);
                 let received = armed - self.regs.doeptsiz(index).read().xfrsiz();
@@ -2788,6 +2826,18 @@ impl<'d, M> embassy_usb_driver::EndpointOut for Endpoint<'d, Out, M>
 where
     M: SharedRawMutex,
 {
+    type Reader<'r>
+        = OtgReader<'d, 'r, M>
+    where
+        Self: 'r;
+
+    fn into_reader<'r>(self, ring: &'r mut [u8], max_len: usize) -> Self::Reader<'r>
+    where
+        Self: 'r,
+    {
+        OtgReader::new(self, ring, max_len)
+    }
+
     async fn read_transfer(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError> {
         let max_packet_size = usize::from(self.max_packet_size());
 
@@ -3061,6 +3111,18 @@ impl<'d, M> embassy_usb_driver::EndpointIn for Endpoint<'d, In, M>
 where
     M: SharedRawMutex,
 {
+    type Writer<'r>
+        = OtgWriter<'d, 'r, M>
+    where
+        Self: 'r;
+
+    fn into_writer<'r>(self, ring: &'r mut [u8]) -> Self::Writer<'r>
+    where
+        Self: 'r,
+    {
+        OtgWriter::new(self, ring)
+    }
+
     async fn write_transfer(&mut self, buf: &[u8], needs_zlp: bool) -> Result<(), EndpointError> {
         if self.info.ep_type == EndpointType::Isochronous {
             // One packet per service interval, which `buf` must fit in. `needs_zlp` doesn't apply.
@@ -3161,13 +3223,18 @@ where
         let data = unsafe { *self.state.in_buffer.get() };
         unsafe { core::slice::from_raw_parts_mut(data, buf.len()) }.copy_from_slice(buf);
         dcache::clean(data, buf.len());
+        self.start_dma(data, buf.len());
+        Ok(())
+    }
 
+    /// Starts a transfer of `len` bytes by DMA from `data`, which the core reads past the data
+    /// cache. The endpoint must be idle.
+    fn start_dma(&self, data: *const u8, len: usize) {
         let index = self.info.addr.index();
         self.mutex.lock(|| {
             self.regs.diepdma(index).write_value(data as u32);
-            self.start_in_transfer(buf.len());
+            self.start_in_transfer(len);
         });
-        Ok(())
     }
 
     async fn write_packet_inner(&mut self, buf: &[u8]) -> Result<(), EndpointDisabledError> {

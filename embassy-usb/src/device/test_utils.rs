@@ -85,12 +85,36 @@ impl Endpoint for TestEndpoint {
 }
 
 impl EndpointIn for TestEndpoint {
+    type Writer<'r>
+        = crate::driver::EndpointRequestWriter<'r, Self>
+    where
+        Self: 'r;
+
+    fn into_writer<'r>(self, ring: &'r mut [u8]) -> Self::Writer<'r>
+    where
+        Self: 'r,
+    {
+        crate::driver::EndpointRequestWriter::new(self, ring)
+    }
+
     async fn write_transfer(&mut self, buf: &[u8], needs_zlp: bool) -> Result<(), EndpointError> {
         Ok(self.io.write(self.info.addr, buf, needs_zlp)?)
     }
 }
 
 impl EndpointOut for TestEndpoint {
+    type Reader<'r>
+        = crate::driver::EndpointRequestReader<'r, Self>
+    where
+        Self: 'r;
+
+    fn into_reader<'r>(self, ring: &'r mut [u8], max_len: usize) -> Self::Reader<'r>
+    where
+        Self: 'r,
+    {
+        crate::driver::EndpointRequestReader::new(self, ring, max_len)
+    }
+
     async fn read_transfer(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError> {
         self.io.read(self.info.addr, buf)
     }

@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 <!-- next-header -->
 ## Unreleased - ReleaseDate
 
+- Device: `into_reader()` returns an `OtgReader` and `into_writer()` an `OtgWriter`. In DMA mode, the core writes each OUT transfer straight to the reader's ring and is armed for the next one as soon as one completes, and sends IN transfers straight from the writer's ring, while the caller fills the other half. Otherwise they work like `EndpointRequestReader`/`EndpointRequestWriter`.
 - Device: `Driver::with_dma` moves the data with the core's internal DMA, in buffer DMA mode, from and to endpoint buffers in the given memory. The CPU no longer reads and writes the FIFOs word by word, and a bulk transfer takes an interrupt per buffer, not per packet: on an STM32N6 at high speed, a CDC-NCM link went from 72 Mbit/s at 94% CPU to 89 Mbit/s at 69%. The driver cleans and invalidates the Cortex-M data cache around the transfers. Isochronous endpoints aren't supported in DMA mode. Without an internal DMA, the CPU moves the data as before.
 - Device, DMA mode: an OUT endpoint is armed for as much as the buffer of the last `read_transfer` takes, up to its own buffer, instead of for one packet. The core receives a whole transfer without the software, and a read that gets less than a transfer leaves the rest for the next one. A CDC-NCM link on an STM32N6 went from 90 to 138 Mbit/s from the PC to the board.
 - Device: writing to an IN endpoint no longer reads DTXFSTS unless the trace log is enabled.

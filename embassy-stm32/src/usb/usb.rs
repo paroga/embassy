@@ -1321,6 +1321,18 @@ impl<'d, T: Instance> Endpoint<'d, T, Out> {
 }
 
 impl<'d, T: Instance> driver::EndpointOut for Endpoint<'d, T, Out> {
+    type Reader<'r>
+        = driver::EndpointRequestReader<'r, Self>
+    where
+        Self: 'r;
+
+    fn into_reader<'r>(self, ring: &'r mut [u8], max_len: usize) -> Self::Reader<'r>
+    where
+        Self: 'r,
+    {
+        driver::EndpointRequestReader::new(self, ring, max_len)
+    }
+
     async fn read_transfer(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError> {
         if self.info.ep_type == EndpointType::Isochronous {
             // One packet per service interval, never merged with the next one.
@@ -1468,6 +1480,18 @@ impl<'d, T: Instance> Endpoint<'d, T, In> {
 }
 
 impl<'d, T: Instance> driver::EndpointIn for Endpoint<'d, T, In> {
+    type Writer<'r>
+        = driver::EndpointRequestWriter<'r, Self>
+    where
+        Self: 'r;
+
+    fn into_writer<'r>(self, ring: &'r mut [u8]) -> Self::Writer<'r>
+    where
+        Self: 'r,
+    {
+        driver::EndpointRequestWriter::new(self, ring)
+    }
+
     async fn write_transfer(&mut self, buf: &[u8], needs_zlp: bool) -> Result<(), EndpointError> {
         let max_packet_size = self.info.max_packet_size as usize;
         if self.info.ep_type == EndpointType::Isochronous {

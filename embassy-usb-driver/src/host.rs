@@ -3,7 +3,7 @@
 use core::marker::PhantomData;
 use core::time::Duration;
 
-use crate::{EndpointInfo, EndpointType, Speed};
+use crate::{EndpointInfo, EndpointType, HeldRing, Speed};
 
 /// Speed of a low- or full-speed device reached through split transactions
 /// (USB 2.0 §11.14) or a `PRE` prefix (USB 1.1 §11.8.6).
@@ -272,15 +272,7 @@ pub struct UsbPipeRequestReader<'r, T: pipe::IsBulkOrIsochronous, D: pipe::IsIn,
     pipe: P,
     ring: &'r mut [u8],
     max_len: usize,
-    /// Held packets, the one `next` returned last included: `count` of them from `head` on.
-    /// The next one goes to `tail` or later.
-    head: usize,
-    tail: usize,
-    count: usize,
-    /// The held packets go on from `head` to the end of the ring, then from its start to `tail`.
-    wrapped: bool,
-    /// Where the packet `next` returned last starts.
-    last: usize,
+    held: HeldRing,
     _pipe: PhantomData<(T, D)>,
 }
 
@@ -289,36 +281,13 @@ impl<'r, T: pipe::IsBulkOrIsochronous, D: pipe::IsIn, P: UsbPipe<T, D>> UsbPipeR
     /// packet size of the endpoint: `ring` must hold as many packets as the caller holds, one
     /// at least.
     pub fn new(pipe: P, ring: &'r mut [u8], max_len: usize) -> Self {
+        let held = HeldRing::new(ring.len(), 4);
         Self {
             pipe,
             ring,
             max_len,
-            head: 0,
-            tail: 0,
-            count: 0,
-            wrapped: false,
-            last: 0,
+            held,
             _pipe: PhantomData,
-        }
-    }
-
-    /// Where the next packet goes: the first room for `max_len` bytes after the held packets.
-    fn room(&mut self) -> Option<usize> {
-        let len = self.ring.len();
-        if self.count == 0 {
-            (self.head, self.tail, self.wrapped) = (0, 0, false);
-            return (self.max_len <= len).then_some(0);
-        }
-        if self.wrapped {
-            return (self.head - self.tail >= self.max_len).then_some(self.tail);
-        }
-        if len - self.tail >= self.max_len {
-            Some(self.tail)
-        } else if self.head >= self.max_len {
-            self.wrapped = true;
-            Some(0)
-        } else {
-            None
         }
     }
 }
@@ -327,33 +296,17 @@ impl<T: pipe::IsBulkOrIsochronous, D: pipe::IsIn, P: UsbPipe<T, D>> UsbPipeReade
     for UsbPipeRequestReader<'_, T, D, P>
 {
     async fn next(&mut self) -> Result<&[u8], PipeError> {
-        let wrapped = self.wrapped;
-        let Some(at) = self.room() else {
+        let Some(at) = self.held.room(self.max_len) else {
             return Err(PipeError::BufferOverflow);
         };
-        let n = match self.pipe.request_in(&mut self.ring[at..at + self.max_len]).await {
-            Ok(n) => n.min(self.max_len),
-            Err(e) => {
-                self.wrapped = wrapped;
-                return Err(e);
-            }
-        };
-        if self.count == 0 {
-            self.head = at;
-        }
-        self.count += 1;
-        self.last = at;
-        self.tail = (at + n.next_multiple_of(4)).min(self.ring.len());
+        let n = self.pipe.request_in(&mut self.ring[at..at + self.max_len]).await?;
+        let n = n.min(self.max_len);
+        self.held.hold(at, n);
         Ok(&self.ring[at..at + n])
     }
 
     fn clear(&mut self, keep_last: bool) {
-        if keep_last && self.count > 0 {
-            // The last packet is the newest: it ends at `tail`, without wrapping.
-            (self.head, self.count, self.wrapped) = (self.last, 1, false);
-        } else {
-            self.count = 0;
-        }
+        self.held.clear(keep_last);
     }
 }
 

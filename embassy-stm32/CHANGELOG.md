@@ -116,6 +116,7 @@ VREFBUF:
 USB:
 - fix: stm32/usb n6: write all of `USBPHYC_CR` (`RETENABLEN1`, `CMN`, `FSEL`, `OTGDISABLE0`) instead of only `FSEL`. The value read back could be 0, which left the PHY in retention mode: it did not clock the OTG core, so the core soft reset never finished and host mode never took effect.
 - feat: stm32/usb n6: `rcc::Config::hse_div2_osc` selects whether the HSE is halved for the USB PHYs. With `HseDiv2Osc` in `mux.otgphy1sel` or `otgphy2sel`, the PHY takes it straight from the oscillator, and no longer loses packets each time the CPU enters or leaves Sleep.
+- feat: stm32/usb: the device driver implements `EndpointOut::into_reader()` and `EndpointIn::into_writer()` with `EndpointRequestReader`/`EndpointRequestWriter`.
 - fix: stm32/usb g5: set usb33sv when using the USB peripheral.
 - change: stm32/usb otg: a `Driver` with a high-speed PHY (`new_hs`, `new_hs_dedicated_pins`, `new_hs_ulpi`) makes a high-speed device. It needs the `high-speed` feature of embassy-usb; without it `embassy_usb::Builder::new` panics.
 - feat: stm32/usb-host: `HostDriver::with_dma` moves the data with the OTG core's DMA, in descriptor (scatter/gather) DMA mode where the core supports it, else in buffer DMA mode. On N6 it also makes the OTG peripheral a secure, privileged RIF master, so its DMA can reach the memory of the application.

@@ -5,8 +5,12 @@
 
 pub mod host;
 mod interval;
+mod ring;
+mod stream;
 
 pub use interval::EndpointInterval;
+pub use ring::HeldRing;
+pub use stream::{EndpointReader, EndpointRequestReader, EndpointRequestWriter, EndpointWriter};
 
 /// Speed of a device or port
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -524,6 +528,28 @@ pub trait EndpointOut: Endpoint {
     ///     - not a multiple of `max_packet_size`.
     ///   - isochronous: a service interval's data is larger than `buf`.
     async fn read_transfer(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError>;
+
+    /// Reader of this endpoint, returned by [`into_reader`](Self::into_reader).
+    ///
+    /// Drivers that can't receive without the caller use [`EndpointRequestReader`].
+    type Reader<'r>: EndpointReader
+    where
+        Self: 'r;
+
+    /// Receive the transfers of this endpoint into `ring`, which holds them until the caller
+    /// is done with them, see [`EndpointReader`]. Each is what
+    /// [`read_transfer`](Self::read_transfer) would read into a buffer of `max_len` bytes,
+    /// which should be a multiple of the max packet size.
+    ///
+    /// [`read_transfer`](Self::read_transfer) has the caller's buffer, so a driver that receives
+    /// into memory of its own copies each transfer there. A reader hands out the transfers
+    /// where they are, and may receive the next one while the caller still works on one. How
+    /// big `ring` must be, and where it must lie for that, is up to the driver: it should hold
+    /// at least two transfers. A driver that can't receive on its own returns an
+    /// [`EndpointRequestReader`], which needs room for one.
+    fn into_reader<'r>(self, ring: &'r mut [u8], max_len: usize) -> Self::Reader<'r>
+    where
+        Self: Sized + 'r;
 }
 
 /// IN Endpoint trait.
@@ -572,6 +598,25 @@ pub trait EndpointIn: Endpoint {
     /// * [`EndpointError::BufferOverflow`] - Isochronous endpoints only: `buf` is longer than a
     ///   service interval's data. Bulk and interrupt endpoints never return this.
     async fn write_transfer(&mut self, buf: &[u8], needs_zlp: bool) -> Result<(), EndpointError>;
+
+    /// Writer of this endpoint, returned by [`into_writer`](Self::into_writer).
+    ///
+    /// Drivers that send only from the caller's buffer use [`EndpointRequestWriter`].
+    type Writer<'r>: EndpointWriter
+    where
+        Self: 'r;
+
+    /// Send transfers on this endpoint from `ring`, see [`EndpointWriter`].
+    ///
+    /// [`EndpointWriter::write_with`] has the caller write a transfer straight into `ring`,
+    /// from where a driver that sends from memory of its own can send it without a copy, while
+    /// the caller fills the next one. How big `ring` must be, and where it must lie for that,
+    /// is up to the driver: it should hold at least two transfers. An
+    /// [`EndpointRequestWriter`] fills the transfer in `ring` and passes it to
+    /// [`write_transfer`](Self::write_transfer): it needs room for one.
+    fn into_writer<'r>(self, ring: &'r mut [u8]) -> Self::Writer<'r>
+    where
+        Self: Sized + 'r;
 }
 
 /// Event returned by [`Bus::poll`].
