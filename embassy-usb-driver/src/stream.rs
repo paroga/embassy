@@ -22,6 +22,10 @@ pub trait EndpointReader: Endpoint {
     ///
     /// The transfers freed must no longer be used: the reader receives into their room again.
     fn clear(&mut self, keep_last: bool);
+
+    /// The transfer [`next`](Self::next) returned last, while it's held: so a caller can work
+    /// through a transfer over several calls of its own.
+    fn last(&self) -> Option<&[u8]>;
 }
 
 /// Transfers sent on an IN endpoint, from a ring, see [`EndpointIn::into_writer`].
@@ -108,6 +112,11 @@ impl<E: EndpointOut> EndpointReader for EndpointRequestReader<'_, E> {
 
     fn clear(&mut self, keep_last: bool) {
         self.held.clear(keep_last);
+    }
+
+    fn last(&self) -> Option<&[u8]> {
+        let (at, len) = self.held.last()?;
+        Some(&self.ring[at..at + len])
     }
 }
 

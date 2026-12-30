@@ -14,8 +14,9 @@ pub struct HeldRing {
     count: usize,
     /// The held pieces go on from `head` to the end of the ring, then from its start to `tail`.
     wrapped: bool,
-    /// Where the piece held last starts.
+    /// Where the piece held last starts, and its length.
     last: usize,
+    last_len: usize,
 }
 
 impl HeldRing {
@@ -29,6 +30,7 @@ impl HeldRing {
             count: 0,
             wrapped: false,
             last: 0,
+            last_len: 0,
         }
     }
 
@@ -55,6 +57,7 @@ impl HeldRing {
         }
         self.count += 1;
         self.last = at;
+        self.last_len = n;
         self.tail = (at + n.next_multiple_of(self.align)).min(self.len);
     }
 
@@ -66,6 +69,11 @@ impl HeldRing {
         } else {
             self.count = 0;
         }
+    }
+
+    /// Where the piece held last starts, and its length, while it's held.
+    pub fn last(&self) -> Option<(usize, usize)> {
+        (self.count > 0).then_some((self.last, self.last_len))
     }
 
     /// The number of held pieces.
@@ -87,14 +95,16 @@ mod tests {
         ring.hold(32, 40);
         // 28 bytes left at the end, and the start is held.
         assert_eq!(ring.room(40), None);
+        assert_eq!(ring.last(), Some((32, 40)));
         ring.clear(true);
+        assert_eq!(ring.last(), Some((32, 40)));
         // Only the piece at 32 is held: the next one wraps.
         assert_eq!(ring.room(32), Some(0));
         ring.hold(0, 10);
         assert_eq!(ring.room(20), Some(12));
         assert_eq!(ring.room(21), None);
         ring.clear(false);
-        assert_eq!((ring.count(), ring.room(100)), (0, Some(0)));
+        assert_eq!((ring.count(), ring.room(100), ring.last()), (0, Some(0), None));
     }
 
     #[test]

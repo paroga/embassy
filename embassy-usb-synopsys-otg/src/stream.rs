@@ -242,6 +242,11 @@ impl<M: SharedRawMutex> EndpointReader for OtgReader<'_, '_, M> {
     fn clear(&mut self, keep_last: bool) {
         self.held.clear(keep_last);
     }
+
+    fn last(&self) -> Option<&[u8]> {
+        let (at, len) = self.held.last()?;
+        Some(&self.ring[at..at + len])
+    }
 }
 
 /// The [`EndpointWriter`] of an IN endpoint, see
