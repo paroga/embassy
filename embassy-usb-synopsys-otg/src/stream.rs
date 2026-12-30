@@ -211,6 +211,10 @@ impl<M: SharedRawMutex> embassy_usb_driver::Endpoint for OtgReader<'_, '_, M> {
         self.ep.is_enabled()
     }
 
+    fn frame_number(&self) -> Option<u16> {
+        self.ep.frame_number()
+    }
+
     async fn set_stalled(&mut self, stalled: bool) {
         self.ep.set_stalled(stalled).await
     }
@@ -309,6 +313,10 @@ impl<M: SharedRawMutex> embassy_usb_driver::Endpoint for OtgWriter<'_, '_, M> {
 
     fn is_enabled(&self) -> bool {
         self.ep.is_enabled()
+    }
+
+    fn frame_number(&self) -> Option<u16> {
+        self.ep.frame_number()
     }
 
     async fn set_stalled(&mut self, stalled: bool) {

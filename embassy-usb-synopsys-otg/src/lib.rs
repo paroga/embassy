@@ -1420,6 +1420,22 @@ fn abort_in_endpoint(regs: Otg, index: usize) {
     int.write(|w| w.set_epdisd(true));
 }
 
+/// The number of the current frame, from DSTS: 11 bits, in milliseconds. At high speed, DSTS
+/// counts microframes. `None` unless `enabled`: the core may not be clocked before the bus is
+/// enabled, and on some chips (STM32N6) reading it then stalls the bus.
+fn frame_number(regs: Otg, enabled: bool) -> Option<u16> {
+    if !enabled {
+        return None;
+    }
+    let dsts = regs.dsts().read();
+    let number = if dsts.enumspd() == vals::Dspd::HIGH_SPEED {
+        dsts.fnsof() >> 3
+    } else {
+        dsts.fnsof()
+    };
+    Some(number & 0x7FF)
+}
+
 /// Sets `SODDFRM` when `frame` is odd, and `SD0PID` when `frame` is even.
 ///
 /// Call with [`State::mutex`] held.
@@ -2478,6 +2494,10 @@ where
         self.state.in_enabled.load(Ordering::Acquire)
     }
 
+    fn frame_number(&self) -> Option<u16> {
+        frame_number(self.regs, self.is_enabled())
+    }
+
     async fn set_stalled(&mut self, stalled: bool) {
         set_endpoint_stalled(
             self.regs,
@@ -2519,6 +2539,10 @@ where
 
     fn is_enabled(&self) -> bool {
         self.state.out_enabled.load(Ordering::Acquire)
+    }
+
+    fn frame_number(&self) -> Option<u16> {
+        frame_number(self.regs, self.is_enabled())
     }
 
     async fn set_stalled(&mut self, stalled: bool) {

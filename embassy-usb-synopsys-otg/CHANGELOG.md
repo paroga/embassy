@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Host: the SOF interrupt is unmasked only while a transfer needs it: an isochronous pipe waiting for its service interval, or an isochronous IN stream outside descriptor DMA mode. At high speed it fired 8000 times a second, also while nothing used it.
 - Host: `OtgPipeReader` holds the packets it returns until `UsbPipeReader::clear()`.
 - Fix: at high speed, the service interval of periodic pipes was converted to frames, rounded up, but counted in microframes, so most pipes were serviced 8 times as often as their endpoint asks: a 1 ms isochronous audio endpoint was polled every microframe.
+- Device: `frame_number()` of the endpoints reads the frame number from DSTS, in milliseconds also at high speed.
 - Fix: writing to an IN endpoint before the bus was enabled read GHWCFG3 of a core that may not be clocked yet, which stalls the bus on the STM32N6. It now fails with `EndpointDisabledError` first, and so does a packet to an isochronous endpoint, which read DSTS.
 
 ## 0.5.0 - 2026-12-07

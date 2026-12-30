@@ -30,9 +30,9 @@ use super::{
     GET_MAX, GET_MIN, GET_RES, HEADER_EOF, HEADER_EOH, HEADER_ERR, HEADER_FID, HEADER_PTS, HEADER_SCR, HEADER_STI,
     INPUT_TERMINAL_ID, ITT_CAMERA, MAX_BULK_PACKET_SIZE_FULL_SPEED, MAX_BULK_PACKET_SIZE_HIGH_SPEED, MAX_FORMATS,
     MAX_FRAME_INTERVALS, MAX_PACKET_SIZE_FULL_SPEED, MAX_PACKET_SIZE_HIGH_SPEED, PAYLOAD_HEADER_LEN_MIN,
-    PAYLOAD_HEADER_LEN_PTS, PAYLOAD_HEADER_LEN_PTS_SCR, PC_PROTOCOL_15, PROCESSING_UNIT_ID,
-    PU_BACKLIGHT_COMPENSATION_CONTROL, PU_BRIGHTNESS_CONTROL, PU_CONTRAST_CONTROL, PU_GAIN_CONTROL, PU_GAMMA_CONTROL,
-    PU_HUE_AUTO_CONTROL, PU_HUE_CONTROL, PU_POWER_LINE_FREQUENCY_CONTROL, PU_SATURATION_CONTROL, PU_SHARPNESS_CONTROL,
+    PAYLOAD_HEADER_LEN_PTS_SCR, PC_PROTOCOL_15, PROCESSING_UNIT_ID, PU_BACKLIGHT_COMPENSATION_CONTROL,
+    PU_BRIGHTNESS_CONTROL, PU_CONTRAST_CONTROL, PU_GAIN_CONTROL, PU_GAMMA_CONTROL, PU_HUE_AUTO_CONTROL, PU_HUE_CONTROL,
+    PU_POWER_LINE_FREQUENCY_CONTROL, PU_SATURATION_CONTROL, PU_SHARPNESS_CONTROL,
     PU_WHITE_BALANCE_TEMPERATURE_AUTO_CONTROL, PU_WHITE_BALANCE_TEMPERATURE_CONTROL, SC_VIDEO_INTERFACE_COLLECTION,
     SC_VIDEOCONTROL, SC_VIDEOSTREAMING, SET_CUR, STILL_CONTROL_LEN, STREAM_CONTROL_LEN, StreamControl, TT_STREAMING,
     USB_CLASS_VIDEO, VC_HEADER, VC_INPUT_TERMINAL, VC_OUTPUT_TERMINAL, VC_PROCESSING_UNIT,
@@ -528,8 +528,25 @@ pub struct PayloadTimestamp {
     /// Presentation Time Stamp (`PTS`) in native device clock units (`dwClockFrequency`).
     pub pts: u32,
     /// Optional Source Clock Reference: `(STC, SOF)` where `STC` is the 32-bit device clock
-    /// counter and `SOF` is the 16-bit USB (micro)frame number.
+    /// counter and `SOF` the 11-bit USB frame number (counting milliseconds, also at high speed)
+    /// in which `STC` was sampled. Only the low 11 bits of `SOF` are sent.
+    ///
+    /// With `None` and a [`Clock`] configured, the camera samples it for every packet itself.
     pub scr_stc: Option<(u32, u16)>,
+}
+
+/// The device clock the camera timestamps its payloads in.
+///
+/// With a clock, every payload header carries a Source Clock Reference (`SCR`): the clock's
+/// value and the USB frame number, sampled together just before the packet is queued, so the
+/// host can relate the clock to its own. The presentation time stamps (`PTS`) of
+/// [`PayloadTimestamp`] count in the same clock.
+#[derive(Debug, Clone, Copy)]
+pub struct Clock {
+    /// Frequency of the clock in Hz, reported to the host as `dwClockFrequency`.
+    pub frequency: u32,
+    /// Reads the clock: a free-running 32-bit counter that wraps around.
+    pub now: fn() -> u32,
 }
 
 /// Everything the camera advertises to the host.
@@ -548,6 +565,9 @@ pub struct Config<'d> {
     pub camera_controls: CameraControls,
     /// Optional Method 2 still image capture configuration.
     pub still: Option<StillConfig<'d>>,
+    /// Optional device clock for `SCR` timestamps. Without it, the camera reports a 48 MHz
+    /// clock and sends `SCR` only when given with [`PayloadTimestamp::scr_stc`].
+    pub clock: Option<Clock>,
 }
 
 impl<'d> Config<'d> {
@@ -570,6 +590,7 @@ impl<'d> Config<'d> {
             processing_controls: ProcessingControls::none(),
             camera_controls: CameraControls::none(),
             still: None,
+            clock: None,
         }
     }
 
@@ -588,6 +609,13 @@ impl<'d> Config<'d> {
     /// Enables Method 2 still image capture.
     pub const fn with_still(mut self, still: StillConfig<'d>) -> Self {
         self.still = Some(still);
+        self
+    }
+
+    /// Timestamps the payloads with the device clock `now`, counting at `frequency` Hz. See
+    /// [`Clock`].
+    pub const fn with_clock(mut self, frequency: u32, now: fn() -> u32) -> Self {
+        self.clock = Some(Clock { frequency, now });
         self
     }
 }
@@ -648,6 +676,7 @@ struct Catalog<'d> {
     processing_controls: ProcessingControls,
     camera_controls: CameraControls,
     still: Option<StillConfig<'d>>,
+    clock_frequency: u32,
 }
 
 impl<'d> Catalog<'d> {
@@ -660,7 +689,7 @@ impl<'d> Catalog<'d> {
             frame_interval,
             max_video_frame_size: frame.frame_size(format.pixel_format),
             max_payload_transfer_size: self.max_packet_size as u32,
-            clock_frequency: CLOCK_FREQUENCY_HZ,
+            clock_frequency: self.clock_frequency,
             // Every payload has the frame ID and end-of-frame bits.
             framing_info: 0b11,
             preferred_version: 0x01,
@@ -1410,6 +1439,7 @@ pub struct Camera<'d, D: Driver<'d>> {
     transport: StreamTransport,
     /// The frame ID bit of the frame being sent.
     frame_id: bool,
+    clock: Option<Clock>,
 }
 
 impl<'d, D: Driver<'d>> Camera<'d, D> {
@@ -1429,6 +1459,7 @@ impl<'d, D: Driver<'d>> Camera<'d, D> {
             processing_controls,
             camera_controls,
             still,
+            clock,
         } = config;
 
         assert!(
@@ -1472,6 +1503,7 @@ impl<'d, D: Driver<'d>> Camera<'d, D> {
             processing_controls,
             camera_controls,
             still,
+            clock_frequency: clock.map_or(CLOCK_FREQUENCY_HZ, |c| c.frequency),
         };
 
         let mut func = builder.function(USB_CLASS_VIDEO, SC_VIDEO_INTERFACE_COLLECTION, PC_PROTOCOL_15);
@@ -1483,7 +1515,7 @@ impl<'d, D: Driver<'d>> Camera<'d, D> {
         let mut alt = vc.alt_setting(USB_CLASS_VIDEO, SC_VIDEOCONTROL, PC_PROTOCOL_15, None);
         alt.descriptors_then_patch(
             |alt| {
-                alt.descriptor(CS_INTERFACE, &vc_header(vs_number));
+                alt.descriptor(CS_INTERFACE, &vc_header(vs_number, catalog.clock_frequency));
                 alt.descriptor(CS_INTERFACE, &camera_input_terminal(&camera_controls));
                 if processing_controls.is_any_enabled() {
                     alt.descriptor(CS_INTERFACE, &processing_unit(&processing_controls));
@@ -1589,6 +1621,7 @@ impl<'d, D: Driver<'d>> Camera<'d, D> {
             max_packet_size: max_packet_size as usize,
             transport,
             frame_id: false,
+            clock,
         }
     }
 
@@ -1704,24 +1737,33 @@ impl<'d, D: Driver<'d>> Camera<'d, D> {
 
     fn start_payload(&mut self, still: bool, timestamp: Option<PayloadTimestamp>) -> FrameWriter<'_, 'd, D> {
         self.frame_id = !self.frame_id;
-        let header_len = match timestamp {
-            None => PAYLOAD_HEADER_LEN_MIN,
-            Some(PayloadTimestamp { scr_stc: None, .. }) => PAYLOAD_HEADER_LEN_PTS,
-            Some(PayloadTimestamp { scr_stc: Some(_), .. }) => PAYLOAD_HEADER_LEN_PTS_SCR,
-        };
         let mut packet = [0u8; MAX_PACKET_SIZE_HIGH_SPEED as usize];
         let mut flags = HEADER_EOH | if self.frame_id { HEADER_FID } else { 0 };
         if still {
             flags |= HEADER_STI;
         }
+        let mut header_len = PAYLOAD_HEADER_LEN_MIN;
         if let Some(ts) = timestamp {
             flags |= HEADER_PTS;
-            packet[2..6].copy_from_slice(&ts.pts.to_le_bytes());
-            if let Some((stc, sof)) = ts.scr_stc {
+            packet[header_len..header_len + 4].copy_from_slice(&ts.pts.to_le_bytes());
+            header_len += 4;
+        }
+
+        // The Source Clock Reference: given, sampled for every packet, or none.
+        let mut clock = None;
+        match (timestamp.and_then(|ts| ts.scr_stc), self.clock) {
+            (Some((stc, sof)), _) => {
                 flags |= HEADER_SCR;
-                packet[6..10].copy_from_slice(&stc.to_le_bytes());
-                packet[10..12].copy_from_slice(&sof.to_le_bytes());
+                write_scr(&mut packet[header_len..header_len + SCR_LEN], stc, sof);
+                header_len += SCR_LEN;
             }
+            // Only while the driver knows the frame number: without it, the host can't use the SCR.
+            (None, Some(c)) if self.endpoint.frame_number().is_some() => {
+                flags |= HEADER_SCR;
+                clock = Some((c.now, header_len));
+                header_len += SCR_LEN;
+            }
+            _ => {}
         }
         packet[0] = header_len as u8;
         packet[1] = flags;
@@ -1741,8 +1783,20 @@ impl<'d, D: Driver<'d>> Camera<'d, D> {
             filled: header_len,
             max_packet_size,
             is_bulk: self.transport == StreamTransport::Bulk,
+            clock,
+            sof: 0,
         }
     }
+}
+
+/// Length of the Source Clock Reference in a payload header.
+const SCR_LEN: usize = 6;
+
+/// Writes a Source Clock Reference: the clock value `stc`, sampled in the 11-bit frame `sof`.
+fn write_scr(scr: &mut [u8], stc: u32, sof: u16) {
+    scr[0..4].copy_from_slice(&stc.to_le_bytes());
+    // Bits 11 to 15 are reserved.
+    scr[4..6].copy_from_slice(&(sof & 0x7FF).to_le_bytes());
 }
 
 /// Streaming writer for a single UVC video or still image frame.
@@ -1753,6 +1807,10 @@ pub struct FrameWriter<'a, 'd, D: Driver<'d>> {
     filled: usize,
     max_packet_size: usize,
     is_bulk: bool,
+    /// The clock to sample the `SCR` with, and where the `SCR` is in the header.
+    clock: Option<(fn() -> u32, usize)>,
+    /// The last frame number, for when the driver no longer knows it.
+    sof: u16,
 }
 
 impl<'a, 'd, D: Driver<'d>> FrameWriter<'a, 'd, D> {
@@ -1767,9 +1825,7 @@ impl<'a, 'd, D: Driver<'d>> FrameWriter<'a, 'd, D> {
 
             // Only flush when more bytes remain so `finish` can attach EOF to the final packet.
             if self.filled == self.max_packet_size && !chunk.is_empty() {
-                self.endpoint
-                    .write_transfer(&self.packet[..self.max_packet_size], false)
-                    .await?;
+                self.send(false).await?;
                 self.filled = self.header_len;
             }
         }
@@ -1779,28 +1835,35 @@ impl<'a, 'd, D: Driver<'d>> FrameWriter<'a, 'd, D> {
     /// Finishes the frame by sending the final packet with `EOF` set (and a ZLP for Bulk if needed).
     pub async fn finish(mut self) -> Result<(), EndpointError> {
         self.packet[1] |= HEADER_EOF;
-        self.endpoint
-            .write_transfer(&self.packet[..self.filled], self.is_bulk)
-            .await?;
-        Ok(())
+        self.send(self.is_bulk).await
     }
 
     /// Aborts the frame by sending the final packet with `ERR | EOF` set so the host discards it.
     pub async fn abort(mut self) -> Result<(), EndpointError> {
         self.packet[1] |= HEADER_ERR | HEADER_EOF;
-        self.endpoint
-            .write_transfer(&self.packet[..self.filled], self.is_bulk)
-            .await?;
-        Ok(())
+        self.send(self.is_bulk).await
+    }
+
+    /// Stamps the packet with the clock, if any, and sends it.
+    async fn send(&mut self, zlp: bool) -> Result<(), EndpointError> {
+        if let Some((now, at)) = self.clock {
+            // The clock and the frame number together, with no interrupt in between, as close to
+            // the transfer as possible.
+            let endpoint = &self.endpoint;
+            let (stc, sof) = critical_section::with(|_| (now(), endpoint.frame_number()));
+            self.sof = sof.unwrap_or(self.sof);
+            write_scr(&mut self.packet[at..at + SCR_LEN], stc, self.sof);
+        }
+        self.endpoint.write_transfer(&self.packet[..self.filled], zlp).await
     }
 }
 
-fn vc_header(video_streaming: InterfaceNumber) -> [u8; 11] {
+fn vc_header(video_streaming: InterfaceNumber, clock_frequency: u32) -> [u8; 11] {
     let mut d = [0; 11];
     d[0] = VC_HEADER;
     d[1..3].copy_from_slice(&BCD_UVC_15.to_le_bytes());
     // d[3..5]: wTotalLength, patched.
-    d[5..9].copy_from_slice(&CLOCK_FREQUENCY_HZ.to_le_bytes());
+    d[5..9].copy_from_slice(&clock_frequency.to_le_bytes());
     d[9] = 1; // bInCollection
     d[10] = video_streaming.0;
     d
@@ -1966,11 +2029,12 @@ mod tests {
         processing_controls: ProcessingControls::none(),
         camera_controls: CameraControls::none(),
         still: None,
+        clock_frequency: CLOCK_FREQUENCY_HZ,
     };
 
     #[test]
     fn unit_descriptors_match_spec_lengths() {
-        assert_eq!(2 + vc_header(InterfaceNumber(1)).len(), 13);
+        assert_eq!(2 + vc_header(InterfaceNumber(1), CLOCK_FREQUENCY_HZ).len(), 13);
         assert_eq!(2 + camera_input_terminal(&CameraControls::none()).len(), 18);
         assert_eq!(2 + processing_unit(&ProcessingControls::none()).len(), 13);
         assert_eq!(2 + streaming_output_terminal(2, 1).len(), 9);
@@ -2203,6 +2267,66 @@ mod tests {
     }
 
     #[test]
+    fn clock_stamps_every_packet() {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        static TICKS: AtomicU32 = AtomicU32::new(0x100);
+        fn now() -> u32 {
+            TICKS.fetch_add(1, Ordering::Relaxed)
+        }
+
+        let driver = TestDriver::default().reserve(0x81).reserve(0x82);
+        let mock = driver.io();
+        let mut config_buf = [0u8; 512];
+        let mut control_buf = [0u8; 64];
+        let mut state = State::new();
+        let mut builder = Builder::new(
+            driver,
+            crate::Config::new(0x1234, 0x5678),
+            &mut config_buf,
+            &mut [],
+            &mut [],
+            &mut control_buf,
+        );
+        let mut config = Config::new(&FORMATS, UsbDeviceSpeed::Full).with_clock(1_000_000, now);
+        config.max_packet_size = 16;
+        let mut camera = Camera::new(&mut builder, &mut state, config);
+        assert_eq!(camera.shared.catalog.default_control().clock_frequency, 1_000_000);
+        mock.set_enabled(0x83, true);
+
+        // Without the frame number, the host can't use an SCR: none is sent.
+        embassy_futures::block_on(camera.write_frame(&[1])).unwrap();
+        // With it, every packet has its own, the frame number in 11 bits.
+        mock.set_frame_number(Some(0x0FFF));
+        let ts = PayloadTimestamp {
+            pts: 0x1122_3344,
+            scr_stc: None,
+        };
+        embassy_futures::block_on(camera.write_frame_with_timestamp(&[1, 2, 3, 4, 5], ts)).unwrap();
+        embassy_futures::block_on(camera.write_frame(&[6])).unwrap();
+        // A given SCR is sent as is.
+        let ts = PayloadTimestamp {
+            pts: 7,
+            scr_stc: Some((0xAABB_CCDD, 0xF802)),
+        };
+        embassy_futures::block_on(camera.write_frame_with_timestamp(&[8], ts)).unwrap();
+
+        let log = mock.writes(0x83);
+        assert_eq!(log[0].0, &[2, 0x83, 1]);
+        assert_eq!(
+            log[1].0,
+            &[
+                12, 0x8C, 0x44, 0x33, 0x22, 0x11, 0x00, 0x01, 0, 0, 0xFF, 0x07, 1, 2, 3, 4
+            ]
+        );
+        assert_eq!(
+            log[2].0,
+            &[12, 0x8E, 0x44, 0x33, 0x22, 0x11, 0x01, 0x01, 0, 0, 0xFF, 0x07, 5]
+        );
+        assert_eq!(log[3].0, &[8, 0x8B, 0x02, 0x01, 0, 0, 0xFF, 0x07, 6]);
+        assert_eq!(log[4].0, &[12, 0x8E, 7, 0, 0, 0, 0xDD, 0xCC, 0xBB, 0xAA, 0x02, 0x00, 8]);
+    }
+
+    #[test]
     fn host_negotiation_and_vc_controls_and_still() {
         const STILL_SIZES: [StillFrame; 1] = [StillFrame::new(640, 480)];
         const STILL_COMP: [u8; 2] = [1, 4];
@@ -2219,6 +2343,7 @@ mod tests {
                 ..CameraControls::none()
             },
             still: Some(StillConfig::new(&STILL_SIZES, &STILL_COMP)),
+            clock_frequency: CLOCK_FREQUENCY_HZ,
         };
         let shared = Shared {
             catalog,

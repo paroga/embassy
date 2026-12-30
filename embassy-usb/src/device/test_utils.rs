@@ -74,6 +74,10 @@ impl Endpoint for TestEndpoint {
         self.io.is_enabled(self.info.addr)
     }
 
+    fn frame_number(&self) -> Option<u16> {
+        self.io.0.frame_number.get()
+    }
+
     async fn set_stalled(&mut self, stalled: bool) {
         self.stalled.set(stalled);
         self.io.stall(self.info.addr, stalled);
@@ -328,6 +332,7 @@ struct TestIoInner {
     stalls: RefCell<Vec<(EndpointAddress, bool)>>,
     disabled: RefCell<Vec<EndpointAddress>>,
     enable_wakers: RefCell<Vec<Waker>>,
+    frame_number: Cell<Option<u16>>,
 }
 
 impl TestIo {
@@ -360,6 +365,11 @@ impl TestIo {
     /// Data of the IN transfers written to `addr`.
     pub fn data(&self, addr: u8) -> Vec<Vec<u8>> {
         self.writes(addr).into_iter().map(|(data, _)| data).collect()
+    }
+
+    /// The frame number that the endpoints report.
+    pub fn set_frame_number(&self, frame_number: Option<u16>) {
+        self.0.frame_number.set(frame_number);
     }
 
     /// Endpoints start enabled.

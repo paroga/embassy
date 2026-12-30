@@ -474,6 +474,16 @@ pub trait Endpoint {
     /// Get whether the endpoint is enabled.
     fn is_enabled(&self) -> bool;
 
+    /// The number of the current USB frame, from the last start-of-frame (SOF) packet: 11 bits,
+    /// counting milliseconds. At high speed, the number of the frame the current microframe is in.
+    /// `None` if the driver doesn't know it, or while the endpoint is disabled.
+    ///
+    /// A device that timestamps its data in the host's time, like a USB Video Class camera with
+    /// its Source Clock Reference, samples it next to its own clock.
+    fn frame_number(&self) -> Option<u16> {
+        None
+    }
+
     /// Set or clear the STALL handshake on this endpoint.
     ///
     /// While stalled, bulk and interrupt endpoints answer tokens with STALL.
