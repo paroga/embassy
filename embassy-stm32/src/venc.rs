@@ -7,9 +7,10 @@
 //!
 //! In H.264 mode, [`H264Mode`], the encoder reads the input picture and the reference frame, and
 //! writes the slice NAL unit, start code included, and the reconstructed frame. It produces a
-//! stream of one reference frame, one slice per frame, IDR and P frames at a fixed QP: constrained
-//! baseline with CAVLC, or main with CABAC, see [`Entropy`]. It writes the SPS and PPS itself, in
-//! front of every IDR frame, so a decoder can start at any of them.
+//! stream of one reference frame, one slice per frame, IDR and P frames at a QP per frame, see
+//! [`Venc::set_qp`]: constrained baseline with CAVLC, or main with CABAC, see [`Entropy`]. It
+//! writes the SPS and PPS itself, in front of every IDR frame, so a decoder can start at any of
+//! them.
 //!
 //! [`Venc::new_h264_intra`] makes an encoder of IDR frames only, which needs no reference frames.
 //!
@@ -176,7 +177,8 @@ pub struct H264Config {
     pub fps_num: u32,
     /// Frame rate denominator.
     pub fps_den: u32,
-    /// QP of the P frames, 0..=51. Lower is better quality and more bits.
+    /// QP of the P frames, 0..=51. Lower is better quality and more bits. The first frames', see
+    /// [`Venc::set_qp`].
     pub qp: u8,
     /// QP of the IDR frames relative to `qp`.
     pub intra_qp_delta: i8,
@@ -202,6 +204,8 @@ impl Default for H264Config {
 /// borrowed for `'b`.
 pub struct H264Mode<'b> {
     cfg: H264Config,
+    /// QP of the next P frames: `cfg.qp` unless [`set_qp`](Venc::set_qp) changed it.
+    qp: u8,
     level: u8,
     mb_w: u32,
     mb_h: u32,
@@ -360,6 +364,7 @@ impl<'b> H264Mode<'b> {
         dcache::clean_invalidate(&buffers[..need]);
 
         Ok(Self {
+            qp: cfg.qp,
             cfg,
             level,
             mb_w,
@@ -400,8 +405,8 @@ impl<'b> H264Mode<'b> {
             FrameType::P => 0,
         };
         let qp = match kind {
-            FrameType::Idr => (self.cfg.qp as i16 + self.cfg.intra_qp_delta as i16) as u8,
-            FrameType::P => self.cfg.qp,
+            FrameType::Idr => (self.qp as i16 + self.cfg.intra_qp_delta as i16) as u8,
+            FrameType::P => self.qp,
         };
         let rec = self.rec[1 - self.reference];
         let reference = self.rec[self.reference];
@@ -663,6 +668,23 @@ impl<'d, 'b, T: Instance> Venc<'d, T, H264Mode<'b>> {
     /// The H.264 level of the stream, times 10.
     pub fn level(&self) -> u8 {
         self.mode.level
+    }
+
+    /// The QP of the next P frames, and of IDR frames relative to it: that of every frame in
+    /// an encoder of IDR frames only.
+    pub fn qp(&self) -> u8 {
+        self.mode.qp
+    }
+
+    /// Change the QP of the next frames, as `qp` in the [`H264Config`] would: P frames take
+    /// `qp`, IDR frames `qp` plus `intra_qp_delta`. The stream's headers keep the configured
+    /// QP, each slice carries the difference.
+    pub fn set_qp(&mut self, qp: u8) -> Result<(), Error> {
+        if qp > 51 || !(0..=51).contains(&(qp as i16 + self.mode.cfg.intra_qp_delta as i16)) {
+            return Err(Error::InvalidConfig);
+        }
+        self.mode.qp = qp;
+        Ok(())
     }
 
     /// Write the SPS and PPS, with their start codes, into `dst`. [`encode`](Self::encode)
