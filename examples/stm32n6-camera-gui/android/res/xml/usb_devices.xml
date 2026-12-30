@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The board, 0xc0de:0xcafe. -->
+    <usb-device vendor-id="49374" product-id="51966" />
+</resources>

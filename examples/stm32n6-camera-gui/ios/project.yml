@@ -1,0 +1,44 @@
+# The Xcode project of the iOS app, for XcodeGen. On a Mac with Xcode, from this directory:
+#
+#     brew install xcodegen
+#     rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+#     xcodegen && open CameraH264.xcodeproj
+#
+# Then pick your team under Signing & Capabilities, and run it on the iPhone. One with USB-C
+# takes the board as a network adapter. The app asks for access to the local network at first.
+name: CameraH264
+options:
+  bundleIdPrefix: dev.embassy
+settings:
+  # The script below runs cargo, which reads and writes outside of the build directory.
+  ENABLE_USER_SCRIPT_SANDBOXING: NO
+targets:
+  CameraH264:
+    type: application
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources: []
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: dev.embassy.n6camera
+      TARGETED_DEVICE_FAMILY: "1,2"
+      # Rust's simulator target here is that of Apple silicon.
+      EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: Camera H.264
+        UILaunchScreen: {}
+        UIRequiresFullScreen: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        NSLocalNetworkUsageDescription: Shows the video of the camera board, a network adapter.
+        NSBonjourServices:
+          - _n6-camera._tcp
+    postCompileScripts:
+      - name: Build with cargo
+        script: ./build.sh
+        basedOnDependencyAnalysis: false
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(EXECUTABLE_PATH)

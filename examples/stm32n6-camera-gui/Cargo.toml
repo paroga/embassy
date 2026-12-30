@@ -1,0 +1,40 @@
+[package]
+name = "stm32n6-camera-gui"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+# The cdylib is the Android app's.
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = "0.38.1"
+libc = "0.2.192"
+rusb = "0.9.4"
+
+[target.'cfg(not(any(target_os = "linux", target_os = "android")))'.dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["wgpu"] }
+openh264 = "0.9.10"
+
+[target.'cfg(target_os = "android")'.dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["android-native-activity", "glow"] }
+ndk = { version = "0.9.0", features = ["audio", "media", "api-level-26"] }
+nusb = "0.2.10"
+# The version of eframe.
+winit = { version = "0.30.13", default-features = false }
+
+# iOS leaves multicast to its own resolver.
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+mdns-sd = "0.23.1"
+
+[dev-dependencies]
+nusb = "0.2.10"
+openh264 = "0.9.10"
+
+# With isochronous transfers, which nusb doesn't have (https://github.com/kevinmehall/nusb/issues/47):
+# the branch `iso` of a fork.
+[patch.crates-io]
+nusb = { git = "https://github.com/paroga/nusb", rev = "6fdf1342518fc0ad3c6ee4475adca1f01339ad24" }
