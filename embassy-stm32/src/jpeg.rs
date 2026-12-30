@@ -1907,6 +1907,31 @@ pub struct Nv12Mut<'a> {
 ///
 /// On the STM32N6 the Cb/Cr interleave runs on Helium (MVE).
 pub fn mcu_to_nv12(info: &ImageInfo, first_row: usize, mcu: &[u8], dst: Nv12Mut<'_>) -> Result<(), Error> {
+    to_nv12(info, first_row, mcu, Some((dst.y, dst.y_stride)), dst.uv, dst.uv_stride)
+}
+
+/// [`mcu_to_nv12`] for the chroma only: the interleaved Cb/Cr pairs into `uv`, rows `uv_stride`
+/// bytes apart. For when something else, such as a DMA with 2D addressing, moves the luma,
+/// which is only a reordering of 8-byte rows.
+pub fn mcu_to_nv12_chroma(
+    info: &ImageInfo,
+    first_row: usize,
+    mcu: &[u8],
+    uv: &mut [u8],
+    uv_stride: usize,
+) -> Result<(), Error> {
+    to_nv12(info, first_row, mcu, None, uv, uv_stride)
+}
+
+/// [`mcu_to_nv12`], the luma only if `y` is given.
+fn to_nv12(
+    info: &ImageInfo,
+    first_row: usize,
+    mcu: &[u8],
+    mut y: Option<(&mut [u8], usize)>,
+    uv: &mut [u8],
+    uv_stride: usize,
+) -> Result<(), Error> {
     if info.color_space != ColorSpace::YCbCr || info.subsampling != ChromaSubsampling::S420 {
         return Err(Error::Unsupported);
     }
@@ -1923,10 +1948,10 @@ pub fn mcu_to_nv12(info: &ImageInfo, first_row: usize, mcu: &[u8], dst: Nv12Mut<
     if rows == 0
         || mcu.len() % row_len != 0
         || first_row + rows > info.mcus_y()
-        || dst.y_stride < w
-        || dst.uv_stride < 2 * cw
-        || dst.y.len() < (lines - 1) * dst.y_stride + w
-        || dst.uv.len() < (clines - 1) * dst.uv_stride + 2 * cw
+        || y.as_ref()
+            .is_some_and(|(y, stride)| *stride < w || y.len() < (lines - 1) * stride + w)
+        || uv_stride < 2 * cw
+        || uv.len() < (clines - 1) * uv_stride + 2 * cw
     {
         return Err(Error::InvalidConfig);
     }
@@ -1936,27 +1961,33 @@ pub fn mcu_to_nv12(info: &ImageInfo, first_row: usize, mcu: &[u8], dst: Nv12Mut<
         let (mcus, edge) = row.as_chunks::<384>().0.split_at(full);
         let lines = (h - my * 16).min(16);
         let clines = (ch - my * 8).min(8);
-        let y = &mut dst.y[i * 16 * dst.y_stride..];
-        let uv = &mut dst.uv[i * 8 * dst.uv_stride..];
+        let mut y = y.as_mut().map(|(y, stride)| (&mut y[i * 16 * *stride..], *stride));
+        let uv = &mut uv[i * 8 * uv_stride..];
         // Two MCUs at a time, row by row: each output row gets a whole 32-byte cache line.
         // The source is prefetched a few MCUs ahead, as the CPU's own prefetcher doesn't
         // follow this pattern; together that is almost twice as fast as MCU by MCU.
         for (g, pair) in mcus.chunks(2).enumerate() {
             let x0 = g * 32;
             let ahead = pair.as_ptr().cast::<u8>().wrapping_add(NV12_PREFETCH);
-            for at in (0..pair.len() * 384).step_by(32) {
-                prefetch(ahead.wrapping_add(at));
+            // Without the luma, only the chroma: the last 128 bytes of each MCU.
+            let from = if y.is_some() { 0 } else { 256 };
+            for m in 0..pair.len() {
+                for at in (m * 384 + from..m * 384 + 384).step_by(32) {
+                    prefetch(ahead.wrapping_add(at));
+                }
             }
-            for r in 0..lines {
-                let at = (r / 8) * 128 + (r % 8) * 8;
-                let out = &mut y[r * dst.y_stride + x0..][..pair.len() * 16];
-                for (o, m) in out.as_chunks_mut::<16>().0.iter_mut().zip(pair) {
-                    o[..8].copy_from_slice(&m[at..at + 8]);
-                    o[8..].copy_from_slice(&m[at + 64..at + 72]);
+            if let Some((y, y_stride)) = y.as_mut() {
+                for r in 0..lines {
+                    let at = (r / 8) * 128 + (r % 8) * 8;
+                    let out = &mut y[r * *y_stride + x0..][..pair.len() * 16];
+                    for (o, m) in out.as_chunks_mut::<16>().0.iter_mut().zip(pair) {
+                        o[..8].copy_from_slice(&m[at..at + 8]);
+                        o[8..].copy_from_slice(&m[at + 64..at + 72]);
+                    }
                 }
             }
             for r in 0..clines {
-                let out = &mut uv[r * dst.uv_stride + x0..][..pair.len() * 16];
+                let out = &mut uv[r * uv_stride + x0..][..pair.len() * 16];
                 for (o, m) in out.as_chunks_mut::<16>().0.iter_mut().zip(pair) {
                     let (cb, cr) = (&m[256 + r * 8..][..8], &m[320 + r * 8..][..8]);
                     interleave8(cb.try_into().unwrap(), cr.try_into().unwrap(), o);
@@ -1966,14 +1997,16 @@ pub fn mcu_to_nv12(info: &ImageInfo, first_row: usize, mcu: &[u8], dst: Nv12Mut<
         // The MCU cut by the right edge of the image.
         if let Some(m) = edge.first() {
             let x0 = full * 16;
-            for r in 0..lines {
-                let at = (r / 8) * 128 + (r % 8) * 8;
-                for (x, o) in y[r * dst.y_stride + x0..][..w - x0].iter_mut().enumerate() {
-                    *o = m[at + (x / 8) * 64 + x % 8];
+            if let Some((y, y_stride)) = y.as_mut() {
+                for r in 0..lines {
+                    let at = (r / 8) * 128 + (r % 8) * 8;
+                    for (x, o) in y[r * *y_stride + x0..][..w - x0].iter_mut().enumerate() {
+                        *o = m[at + (x / 8) * 64 + x % 8];
+                    }
                 }
             }
             for r in 0..clines {
-                for (x, o) in uv[r * dst.uv_stride + x0..][..2 * cw - x0].iter_mut().enumerate() {
+                for (x, o) in uv[r * uv_stride + x0..][..2 * cw - x0].iter_mut().enumerate() {
                     *o = m[256 + (x % 2) * 64 + r * 8 + x / 2];
                 }
             }
