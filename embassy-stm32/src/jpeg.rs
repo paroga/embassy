@@ -1090,11 +1090,11 @@ fn scale_factor(quality: u8) -> u32 {
     if q >= 50 { 200 - q * 2 } else { 5000 / q }
 }
 
-fn lum_quant_scaled(quality: u8) -> [u8; 64] {
+pub(crate) fn lum_quant_scaled(quality: u8) -> [u8; 64] {
     quant_scaled(&LUM_QUANT, quality)
 }
 
-fn chrom_quant_scaled(quality: u8) -> [u8; 64] {
+pub(crate) fn chrom_quant_scaled(quality: u8) -> [u8; 64] {
     quant_scaled(&CHROM_QUANT, quality)
 }
 
@@ -1297,6 +1297,19 @@ fn write_dc_huffenc(base: *mut u32, code_len: &[u8; DC_HUFF_TABLE_SIZE], code: &
 // ===== JFIF header emission =====
 
 fn emit_jfif_header(cfg: &EncodeConfig, dst: &mut [u8]) -> Result<usize, Error> {
+    let lum_q = lum_quant_scaled(cfg.quality);
+    let chrom_q = chrom_quant_scaled(cfg.quality);
+    emit_jfif_header_with(cfg, &lum_q, &chrom_q, dst)
+}
+
+/// The JFIF header up to SOS, with the quantization tables `lum_q` and `chrom_q` instead of
+/// those of `cfg.quality`. The tables are in raster order.
+pub(crate) fn emit_jfif_header_with(
+    cfg: &EncodeConfig,
+    lum_q: &[u8; 64],
+    chrom_q: &[u8; 64],
+    dst: &mut [u8],
+) -> Result<usize, Error> {
     let mut w = Writer::new(dst);
 
     // SOI
@@ -1313,11 +1326,9 @@ fn emit_jfif_header(cfg: &EncodeConfig, dst: &mut [u8]) -> Result<usize, Error> 
     ])?;
 
     // DQT(s)
-    let lum_q = lum_quant_scaled(cfg.quality);
-    let chrom_q = chrom_quant_scaled(cfg.quality);
-    emit_dqt(&mut w, 0, &lum_q)?;
+    emit_dqt(&mut w, 0, lum_q)?;
     if matches!(cfg.color_space, ColorSpace::YCbCr) {
-        emit_dqt(&mut w, 1, &chrom_q)?;
+        emit_dqt(&mut w, 1, chrom_q)?;
     }
 
     // SOF0 (baseline)
