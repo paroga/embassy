@@ -357,6 +357,83 @@ impl<T: pipe::IsBulkOrIsochronous, D: pipe::IsIn, P: UsbPipe<T, D>> UsbPipeReade
     }
 }
 
+/// Packets sent on an OUT pipe back to back, from a ring, see [`UsbPipe::into_writer`].
+///
+/// Each [`write`](Self::write) queues one packet; this is not a byte stream like
+/// `embedded_io::Write`.
+pub trait UsbPipeWriter {
+    /// Queue `packet` to go out after the packets queued before it. Waits while the stream's
+    /// ring is full.
+    ///
+    /// On an isochronous pipe, each packet goes out in a service interval of its own, and a
+    /// service interval that comes while nothing is queued goes out empty. `packet` must fit
+    /// in one service interval of the endpoint. `Err(PipeError::Disconnected)` ends the stream.
+    ///
+    /// Dropping the future before it's done drops the packet, but no other.
+    async fn write(&mut self, packet: &[u8]) -> Result<(), PipeError>;
+
+    /// Queue a packet that `fill` writes in place, as [`write`](Self::write) does with a
+    /// packet it copies: once there is room, `fill` gets a buffer of `max_len` bytes, whose
+    /// contents are unspecified, and returns the length of the packet it wrote there, at most
+    /// `max_len`.
+    ///
+    /// `max_len` must fit in one service interval of the endpoint, and in the room the stream
+    /// has for a packet; `Err(PipeError::BufferOverflow)` otherwise, without calling `fill`.
+    /// Dropping the future before it's done drops `fill` uncalled, or the packet it wrote.
+    async fn write_with(&mut self, max_len: usize, fill: impl FnOnce(&mut [u8]) -> usize) -> Result<(), PipeError>;
+
+    /// Wait until the queued packets have gone out. A stream that waits for more packets
+    /// before it starts sending starts now.
+    ///
+    /// Dropping the stream drops what is still queued: flush it first to send everything.
+    async fn flush(&mut self) -> Result<(), PipeError>;
+}
+
+/// [`UsbPipeWriter`] for drivers that send only while the caller waits: each
+/// [`write`](UsbPipeWriter::write) call is one [`UsbPipe::request_out`].
+/// [`write_with`](UsbPipeWriter::write_with) fills the packet in `ring` first.
+///
+/// `T` and `D` are the type parameters of the pipe: [`pipe::Bulk`] or [`pipe::Isochronous`], and
+/// [`pipe::Out`].
+pub struct UsbPipeRequestWriter<'r, T: pipe::IsBulkOrIsochronous, D: pipe::IsOut, P: UsbPipe<T, D>> {
+    pipe: P,
+    ring: &'r mut [u8],
+    _pipe: PhantomData<(T, D)>,
+}
+
+impl<'r, T: pipe::IsBulkOrIsochronous, D: pipe::IsOut, P: UsbPipe<T, D>> UsbPipeRequestWriter<'r, T, D, P> {
+    /// Send on `pipe`. [`write_with`](UsbPipeWriter::write_with) fills the packet in `ring`,
+    /// which must hold one packet.
+    pub fn new(pipe: P, ring: &'r mut [u8]) -> Self {
+        Self {
+            pipe,
+            ring,
+            _pipe: PhantomData,
+        }
+    }
+}
+
+impl<T: pipe::IsBulkOrIsochronous, D: pipe::IsOut, P: UsbPipe<T, D>> UsbPipeWriter
+    for UsbPipeRequestWriter<'_, T, D, P>
+{
+    async fn write(&mut self, packet: &[u8]) -> Result<(), PipeError> {
+        self.pipe.request_out(packet, false).await
+    }
+
+    async fn write_with(&mut self, max_len: usize, fill: impl FnOnce(&mut [u8]) -> usize) -> Result<(), PipeError> {
+        let Some(buf) = self.ring.get_mut(..max_len) else {
+            return Err(PipeError::BufferOverflow);
+        };
+        let len = fill(buf).min(max_len);
+        self.pipe.request_out(&self.ring[..len], false).await
+    }
+
+    async fn flush(&mut self) -> Result<(), PipeError> {
+        // Each write is done once it returns.
+        Ok(())
+    }
+}
+
 /// Main USB host controller trait.
 ///
 /// Covers the bus-level operations that must be serialised on a single
@@ -638,6 +715,34 @@ pub trait UsbPipe<T: pipe::Type, D: pipe::Direction> {
         Self: Sized + 'r,
         T: pipe::IsBulkOrIsochronous,
         D: pipe::IsIn;
+
+    /// Writer of a bulk or isochronous OUT pipe, returned by [`into_writer`](Self::into_writer).
+    ///
+    /// Drivers that can't send without the caller use [`UsbPipeRequestWriter`].
+    type Writer<'r>: UsbPipeWriter
+    where
+        Self: 'r,
+        T: pipe::IsBulkOrIsochronous,
+        D: pipe::IsOut;
+
+    /// Send on this isochronous OUT pipe continuously, one packet per service interval, from
+    /// the slots of `ring`. A bulk OUT pipe can be written the same way, one packet at a time.
+    ///
+    /// [`request_out`](Self::request_out) sends one packet per call, and the time until the
+    /// next call can make the device miss service intervals. A stream queues the packets in
+    /// `ring` and sends them on its own, so the caller only has to keep the queue from running
+    /// empty. Drivers divide `ring` into slots of one packet each; how many it should hold, and
+    /// how much room each takes, is up to the driver. A driver that can't send on its own
+    /// returns a [`UsbPipeRequestWriter`], as drivers typically do for bulk pipes. That one only
+    /// fills the packets of [`UsbPipeWriter::write_with`] in `ring`: it must hold one packet.
+    ///
+    /// Dropping the stream stops it, drops what is still queued (see [`UsbPipeWriter::flush`]),
+    /// and frees the pipe.
+    fn into_writer<'r>(self, ring: &'r mut [u8]) -> Result<Self::Writer<'r>, HostError>
+    where
+        Self: Sized + 'r,
+        T: pipe::IsBulkOrIsochronous,
+        D: pipe::IsOut;
 }
 
 #[cfg(test)]

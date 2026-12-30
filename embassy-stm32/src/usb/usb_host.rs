@@ -8,7 +8,7 @@ use core::task::Poll;
 use embassy_sync::waitqueue::AtomicWaker;
 use embassy_usb_driver::host::{
     AddressSet, DeviceEvent, HostError, PipeError, TimeoutConfig, UsbHostAllocator, UsbHostController, UsbPipe,
-    UsbPipeRequestReader, pipe,
+    UsbPipeRequestReader, UsbPipeRequestWriter, pipe,
 };
 use embassy_usb_driver::{EndpointType, Speed};
 use stm32_metapac::common::{RW, Reg};
@@ -789,6 +789,22 @@ impl<'d, I: SealedHostInstance, T: pipe::Type, D: pipe::Direction> UsbPipe<T, D>
     {
         let max_len = self.max_packet_size_in as usize;
         Ok(UsbPipeRequestReader::new(self, ring, max_len))
+    }
+
+    type Writer<'r>
+        = UsbPipeRequestWriter<'r, T, D, Self>
+    where
+        Self: 'r,
+        T: pipe::IsBulkOrIsochronous,
+        D: pipe::IsOut;
+
+    fn into_writer<'r>(self, ring: &'r mut [u8]) -> Result<Self::Writer<'r>, HostError>
+    where
+        Self: 'r,
+        T: pipe::IsBulkOrIsochronous,
+        D: pipe::IsOut,
+    {
+        Ok(UsbPipeRequestWriter::new(self, ring))
     }
 }
 

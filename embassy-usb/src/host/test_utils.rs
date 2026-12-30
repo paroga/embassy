@@ -4,7 +4,8 @@
 use core::cell::RefCell;
 
 use embassy_usb_driver::host::{
-    HostError, PipeError, SplitInfo, TimeoutConfig, UsbHostAllocator, UsbPipe, UsbPipeRequestReader, pipe,
+    HostError, PipeError, SplitInfo, TimeoutConfig, UsbHostAllocator, UsbPipe, UsbPipeRequestReader,
+    UsbPipeRequestWriter, pipe,
 };
 use embassy_usb_driver::{EndpointInfo, Speed};
 use heapless::Deque;
@@ -295,6 +296,22 @@ impl<T: pipe::Type, D: pipe::Direction> UsbPipe<T, D> for MockPipe<'_> {
     {
         let max_len = self.max_packet_size as usize;
         Ok(UsbPipeRequestReader::new(self, ring, max_len))
+    }
+
+    type Writer<'r>
+        = UsbPipeRequestWriter<'r, T, D, Self>
+    where
+        Self: 'r,
+        T: pipe::IsBulkOrIsochronous,
+        D: pipe::IsOut;
+
+    fn into_writer<'r>(self, ring: &'r mut [u8]) -> Result<Self::Writer<'r>, HostError>
+    where
+        Self: 'r,
+        T: pipe::IsBulkOrIsochronous,
+        D: pipe::IsOut,
+    {
+        Ok(UsbPipeRequestWriter::new(self, ring))
     }
 }
 

@@ -577,7 +577,7 @@ pub fn bus<'d, C: UsbHostController<'d>>(
 
 #[cfg(test)]
 mod tests {
-    use embassy_usb_driver::host::{TimeoutConfig, UsbPipeRequestReader};
+    use embassy_usb_driver::host::{TimeoutConfig, UsbPipeRequestReader, UsbPipeRequestWriter};
 
     use super::*;
 
@@ -644,6 +644,22 @@ mod tests {
             Self: 'r,
             T: pipe::IsBulkOrIsochronous,
             D: pipe::IsIn,
+        {
+            match self {}
+        }
+
+        type Writer<'r>
+            = UsbPipeRequestWriter<'r, T, D, NoPipe>
+        where
+            Self: 'r,
+            T: pipe::IsBulkOrIsochronous,
+            D: pipe::IsOut;
+
+        fn into_writer<'r>(self, _: &'r mut [u8]) -> Result<Self::Writer<'r>, HostError>
+        where
+            Self: 'r,
+            T: pipe::IsBulkOrIsochronous,
+            D: pipe::IsOut,
         {
             match self {}
         }
