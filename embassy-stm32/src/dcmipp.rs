@@ -195,6 +195,74 @@ pub struct DownsizeConfig {
     pub output: (u16, u16),
 }
 
+/// How many of the pixels or lines a decimation keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+#[repr(u8)]
+pub enum Decimate {
+    /// All.
+    All = 0,
+    /// One in 2.
+    By2 = 1,
+    /// One in 4.
+    By4 = 2,
+    /// One in 8.
+    By8 = 3,
+}
+
+/// Decimation: drops pixels and lines, where the downsize averages them. Use it for what the
+/// downsize can't do alone: more than 8 times smaller, or an input wider than the 2688 pixels
+/// that the demosaicing takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct DecimationConfig {
+    /// The pixels of a line to keep.
+    pub horizontal: Decimate,
+    /// The lines to keep.
+    pub vertical: Decimate,
+}
+
+/// Lines to remove from the frame before any processing: statistics that a sensor puts above
+/// and below the picture, which would disturb the demosaicing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct LineRemoval {
+    /// Lines to remove at the top, 0 to 7.
+    pub first: u8,
+    /// Lines to keep after those, 1 to 4094, or `None` for all the others.
+    pub keep: Option<u16>,
+}
+
+/// The register of a decimation.
+fn decimation_reg(d: Option<DecimationConfig>) -> crate::pac::dcmipp::regs::Dccr {
+    let mut w = crate::pac::dcmipp::regs::Dccr::default();
+    if let Some(d) = d {
+        w.set_enable(true);
+        w.set_hdec(crate::pac::dcmipp::vals::Dec::from_bits(d.horizontal as u8));
+        w.set_vdec(crate::pac::dcmipp::vals::Dec::from_bits(d.vertical as u8));
+    }
+    w
+}
+
+/// The lines that a pipe writes, if the crop or the downsize sets their number: the decimation is
+/// between the two.
+fn frame_lines(
+    crop: crate::pac::dcmipp::regs::Crszr,
+    decimation: crate::pac::dcmipp::regs::Dccr,
+    downsize: crate::pac::dcmipp::regs::Dscr,
+    size: crate::pac::dcmipp::regs::Dsszr,
+) -> Option<u16> {
+    if downsize.enable() {
+        return Some(size.vsize());
+    }
+    let by = if decimation.enable() {
+        1 << decimation.vdec().to_bits()
+    } else {
+        1
+    };
+    crop.enable().then(|| crop.vsize().div_ceil(by))
+}
+
 /// Per-channel multiplicative gain applied through the Pipe1 colour-
 /// conversion matrix as a diagonal. `1.0` is pass-through. The hardware
 /// encodes each coefficient as 11-bit signed two's complement with a
@@ -531,12 +599,19 @@ pub struct Pipe1Config {
     pub pitch_bytes: u16,
     /// Swap R/B components (or U/V for YUV). Useful e.g. to flip NV21 ↔ NV12.
     pub swap_rb: bool,
+    /// Lines to remove from the frame, before any processing.
+    pub line_removal: Option<LineRemoval>,
+    /// Decimation of the input, before the demosaicing, which takes at most 2688 pixels per line.
+    /// Of raw Bayer it keeps pairs of pixels and of lines, so the pattern stays.
+    pub input_decimation: Option<DecimationConfig>,
     /// Demosaic configuration. `None` bypasses the demosaic block (input must
     /// already be RGB/YUV). `Some(pattern)` enables it for the given Bayer
     /// layout — required when the sensor feeds 8/10/12/14-bit raw Bayer.
     pub demosaic: Option<BayerPattern>,
     /// Crop window (in pixels). Applied before downsize.
     pub crop: Option<CropConfig>,
+    /// Decimation after the crop and before the downsize.
+    pub decimation: Option<DecimationConfig>,
     /// Downsize configuration. Ratios outside 1×..8× are clamped.
     pub downsize: Option<DownsizeConfig>,
 }
@@ -553,8 +628,11 @@ impl Pipe1Config {
             output,
             pitch_bytes,
             swap_rb: false,
+            line_removal: None,
+            input_decimation: None,
             demosaic: None,
             crop: None,
+            decimation: None,
             downsize: None,
         }
     }
@@ -579,6 +657,8 @@ pub struct Pipe2Config {
     pub swap_rb: bool,
     /// Crop window. Applied before downsize.
     pub crop: Option<CropConfig>,
+    /// Decimation after the crop and before the downsize.
+    pub decimation: Option<DecimationConfig>,
     /// Downsize configuration.
     pub downsize: Option<DownsizeConfig>,
 }
@@ -593,6 +673,7 @@ impl Pipe2Config {
             pitch_bytes,
             swap_rb: false,
             crop: None,
+            decimation: None,
             downsize: None,
         }
     }
@@ -897,6 +978,15 @@ impl<'d, T: Instance> Pipe1<'d, T> {
             w.set_pipen(false);
         });
 
+        r.p1srcr().write(|w| {
+            if let Some(l) = cfg.line_removal {
+                w.set_cropen(true);
+                w.set_firstlinedel(l.first.min(7));
+                w.set_lastline(l.keep.unwrap_or(0) & 0x0FFF);
+            }
+        });
+        r.p1decr().write_value(decimation_reg(cfg.input_decimation));
+
         match cfg.demosaic {
             Some(pattern) => r.p1dmcr().modify(|w| {
                 w.set_type_(crate::pac::dcmipp::vals::Bayertype::from_bits(pattern as u8));
@@ -919,6 +1009,8 @@ impl<'d, T: Instance> Pipe1<'d, T> {
             }
             None => r.p1crszr().modify(|w| w.set_enable(false)),
         }
+
+        r.p1dccr().write_value(decimation_reg(cfg.decimation));
 
         match cfg.downsize {
             Some(ds) => {
@@ -1009,13 +1101,12 @@ impl<'d, T: Instance> Pipe1<'d, T> {
     /// sets its height.
     fn frame_len() -> Option<usize> {
         let r = T::regs();
-        let lines = if r.p1dscr().read().enable() {
-            r.p1dsszr().read().vsize()
-        } else if r.p1crszr().read().enable() {
-            r.p1crszr().read().vsize()
-        } else {
-            return None;
-        };
+        let lines = frame_lines(
+            r.p1crszr().read(),
+            r.p1dccr().read(),
+            r.p1dscr().read(),
+            r.p1dsszr().read(),
+        )?;
         Some(usize::from(r.p1ppm0pr().read().pitch()) * usize::from(lines))
     }
 
@@ -1332,8 +1423,9 @@ impl<'d, T: Instance> Pipe1<'d, T> {
         });
     }
 
-    /// Limit the statistics to `window`, in pixels of the frame entering Pipe1 (before the
-    /// crop), or let them take the whole frame with `None`.
+    /// Limit the statistics to `window`, in pixels of the frame after
+    /// [`Pipe1Config::line_removal`] and [`Pipe1Config::input_decimation`], before the crop, or let
+    /// them take the whole frame with `None`.
     pub fn set_statistics_window(&mut self, window: Option<CropConfig>) {
         let r = T::regs();
         match window {
@@ -1463,6 +1555,8 @@ impl<'d, T: Instance> Pipe2<'d, T> {
             None => r.p2crszr().modify(|w| w.set_enable(false)),
         }
 
+        r.p2dccr().write_value(decimation_reg(cfg.decimation));
+
         match cfg.downsize {
             Some(ds) => {
                 let (hratio, hdiv) = downsize_coeffs(ds.input.0, ds.output.0);
@@ -1552,13 +1646,12 @@ impl<'d, T: Instance> Pipe2<'d, T> {
     /// sets its height.
     fn frame_len() -> Option<usize> {
         let r = T::regs();
-        let lines = if r.p2dscr().read().enable() {
-            r.p2dsszr().read().vsize()
-        } else if r.p2crszr().read().enable() {
-            r.p2crszr().read().vsize()
-        } else {
-            return None;
-        };
+        let lines = frame_lines(
+            r.p2crszr().read(),
+            r.p2dccr().read(),
+            r.p2dscr().read(),
+            r.p2dsszr().read(),
+        )?;
         Some(usize::from(r.p2ppm0pr().read().pitch()) * usize::from(lines))
     }
 
