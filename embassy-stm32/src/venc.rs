@@ -12,6 +12,10 @@
 //! writes the SPS and PPS itself, in front of every IDR frame, so a decoder can start at any of
 //! them.
 //!
+//! [`Venc::set_slice_rows`] splits each frame into slices of a few macroblock rows, which
+//! [`RowFrame::ready`] hands out as the encoder finishes them, to send a frame while the rest of
+//! it is still being encoded.
+//!
 //! [`Venc::new_h264_intra`] makes an encoder of IDR frames only, which needs no reference frames,
 //! and [`Venc::encode_rows`] takes the input a few macroblock rows at a time through a ring,
 //! [`Nv12Ring`]: together they encode 1080p in about 0.5 MB of RAM besides the output.
@@ -255,6 +259,8 @@ pub struct H264Mode<'b> {
     need_idr: bool,
     /// IDR frames only, without reconstructed frames.
     intra: bool,
+    /// Macroblock rows per slice, 0 for one slice per frame.
+    slice_rows: u8,
     _buffers: PhantomData<&'b mut [u8]>,
 }
 
@@ -409,6 +415,7 @@ impl<'b> H264Mode<'b> {
             idr_pic_id: 0,
             need_idr: true,
             intra,
+            slice_rows: 0,
             _buffers: PhantomData,
         })
     }
@@ -422,8 +429,13 @@ impl<'b> H264Mode<'b> {
 
     /// Set up a frame of `kind`, which may turn into an IDR frame, with its output into `dst`.
     /// Returns the frame type, the length of the header the CPU wrote, the SPS and PPS of an IDR
-    /// frame, which the encoder carries on from the 8-byte word holding its end.
-    fn begin<T: Instance>(&mut self, kind: FrameType, dst: &mut [u8]) -> Result<(FrameType, usize), Error> {
+    /// frame, which the encoder carries on from the 8-byte word holding its end, and with slices,
+    /// where in `dst` the encoder writes the size of each.
+    fn begin<T: Instance>(
+        &mut self,
+        kind: FrameType,
+        dst: &mut [u8],
+    ) -> Result<(FrameType, usize, Option<usize>), Error> {
         let kind = if self.need_idr || self.intra {
             FrameType::Idr
         } else {
@@ -445,7 +457,25 @@ impl<'b> H264Mode<'b> {
 
         let regs = T::regs();
         self.frame_registers(regs, kind, qp);
-        stream_registers(regs, dst, header)?;
+        // With slices, the encoder writes the size of each into a table, in the last whole cache
+        // lines of `dst`: a 32-bit word per slice, at most one per macroblock row, and some to
+        // spare.
+        let table = match self.slice_rows {
+            0 => None,
+            _ => {
+                let usable = dst.len() & !(CACHE_LINE - 1);
+                let len = ((self.mb_h as usize + 4) * 4).next_multiple_of(CACHE_LINE);
+                let at = usable.checked_sub(len).ok_or(Error::InvalidOutput)?;
+                // Zero, so that a size the encoder counted but which is not in the RAM yet reads
+                // as zero, not as what the buffer held before: a slice is never empty. Then
+                // nothing of the CPU's in the cache, which would overwrite what the encoder wrote.
+                dst[at..usable].fill(0);
+                dcache::clean(&dst[at..usable]);
+                regs.base_control().write_value(dst.as_ptr() as u32 + at as u32);
+                Some(at)
+            }
+        };
+        stream_registers(regs, &dst[..table.unwrap_or(dst.len())], header)?;
         regs.base_ref_lum().write_value(reference.0);
         regs.base_ref_chr().write_value(reference.1);
         regs.h264_base_ref_lum2().write_value(reference.0);
@@ -461,7 +491,7 @@ impl<'b> H264Mode<'b> {
         regs.base_mv_write().write_value(self.mb_info);
         // The whole input in memory, unless `encode_rows` says otherwise.
         regs.swreg497().write(|_| {});
-        Ok((kind, header))
+        Ok((kind, header, table))
     }
 
     /// Finish a frame of `kind` that ended with `result`: its length in `dst`.
@@ -500,6 +530,11 @@ impl<'b> H264Mode<'b> {
         w.set_height(self.mb_h as u16);
         w.set_rec_write_buffer(true);
         w.set_rec_write_disable(self.intra);
+        if self.slice_rows > 0 {
+            // An interrupt, and the size of the slice in the table, after each slice.
+            w.set_int_slice_ready(true);
+            w.set_nal_size_write(true);
+        }
         w.set_picture_type(match kind {
             FrameType::Idr => 1,
             FrameType::P => 0,
@@ -532,6 +567,7 @@ impl<'b> H264Mode<'b> {
             w.set_inter4_restrict(self.level >= 31);
             // The tables of cabac_init_idc 0, which the encoder writes into the slice headers.
             w.set_cabac_init_idc(0);
+            w.set_slice_size(self.slice_rows);
             if self.cfg.entropy == Entropy::Cabac {
                 // entropy_coding_mode, not in the PAC.
                 w.0 |= 1 << 18;
@@ -721,6 +757,20 @@ impl<'d, 'b, T: Instance> Venc<'d, T, H264Mode<'b>> {
         Ok(())
     }
 
+    /// Encode the next frames as slices of `rows` macroblock rows each, 1 to 127, or as one slice
+    /// with 0, the default. Each slice is a NAL unit of its own, which a decoder can decode
+    /// alone: [`RowFrame::ready`] hands them out as the encoder finishes them. Slices cost some
+    /// bytes, their headers, and some compression, as the prediction does not cross them. With
+    /// slices, the encoder writes their sizes into the last `(rows of macroblocks + 4) * 4`
+    /// bytes of the output, rounded up to 32, which the frame can't use.
+    pub fn set_slice_rows(&mut self, rows: u8) -> Result<(), Error> {
+        if rows > 127 {
+            return Err(Error::InvalidConfig);
+        }
+        self.mode.slice_rows = rows;
+        Ok(())
+    }
+
     /// Write the SPS and PPS, with their start codes, into `dst`. [`encode`](Self::encode)
     /// writes them before every IDR frame anyway.
     pub fn headers(&self, dst: &mut [u8]) -> Result<usize, Error> {
@@ -732,7 +782,7 @@ impl<'d, 'b, T: Instance> Venc<'d, T, H264Mode<'b>> {
     /// is an IDR frame whatever `kind` says.
     pub async fn encode(&mut self, picture: Picture<'_>, kind: FrameType, dst: &mut [u8]) -> Result<usize, Error> {
         let input = input_regs(self.mode.cfg.width, self.mode.cfg.height, picture)?;
-        let (kind, header) = self.mode.begin::<T>(kind, dst)?;
+        let (kind, header, _) = self.mode.begin::<T>(kind, dst)?;
         let aligned = header & !7;
         input.write(T::regs());
         let result = run::<T>(self.mode.swreg14(kind)).await;
@@ -780,7 +830,7 @@ impl<'d, 'b, T: Instance> Venc<'d, T, H264Mode<'b>> {
         {
             return Err(Error::InvalidInput);
         }
-        let (kind, header) = self.mode.begin::<T>(kind, dst)?;
+        let (kind, header, table) = self.mode.begin::<T>(kind, dst)?;
         let aligned = header & !7;
         let regs = T::regs();
         let mut swreg15 = pac::venc::regs::Swreg15(0);
@@ -804,6 +854,12 @@ impl<'d, 'b, T: Instance> Venc<'d, T, H264Mode<'b>> {
             kind,
             dst,
             aligned,
+            table,
+            slices: 0,
+            // What the CPU wrote, the SPS and PPS of an IDR frame: the sizes of the slices count
+            // from its end.
+            ready: header,
+            returned: 0,
             written: 0,
             running: None,
             result: None,
@@ -824,6 +880,14 @@ pub struct RowFrame<'e, 'b, T: Instance> {
     kind: FrameType,
     dst: &'e mut [u8],
     aligned: usize,
+    /// Where in `dst` the encoder writes the sizes of the slices, with slices.
+    table: Option<usize>,
+    /// The slices counted in `ready`.
+    slices: usize,
+    /// The bytes at the start of `dst` that are done: see [`ready`](Self::ready).
+    ready: usize,
+    /// The `ready` that [`ready`](Self::ready) last returned.
+    returned: usize,
     /// Rows written into the ring.
     written: usize,
     /// Stops the encoder if the frame is dropped, once started.
@@ -974,10 +1038,83 @@ impl<'e, 'b, T: Instance> RowFrame<'e, 'b, T> {
         len
     }
 
-    /// Note the interrupt status bits: the end of the frame, or more rows read.
+    /// Note the interrupt status bits: the end of the frame, more rows read, or more slices
+    /// done.
     fn status(&mut self, status: pac::venc::regs::Swreg1) {
+        if let Some(table) = self.table {
+            self.take_slices(table);
+        }
         if status.irq_frame_ready() || status.0 & ERROR_IRQS != 0 {
-            self.result = Some(finish::<T>(status));
+            let result = finish::<T>(status);
+            if result.is_ok() {
+                // The whole frame, its last slice too.
+                let end = stream_len(T::regs(), self.dst, self.aligned);
+                self.ready = self.ready.max(end);
+            }
+            self.result = Some(result);
+        }
+    }
+
+    /// Count the slices the encoder finished since the last call into `ready`, from the sizes
+    /// it wrote into the table at `table`.
+    fn take_slices(&mut self, table: usize) {
+        let done = T::regs().swreg21().read().num_slices_ready() as usize;
+        if done <= self.slices || table + 4 * done > self.dst.len() {
+            return;
+        }
+        let sizes = &self.dst[table..table + 4 * done];
+        dcache::written(sizes);
+        let start = self.ready;
+        for i in self.slices..done {
+            let size = u32::from_le_bytes(sizes[4 * i..4 * i + 4].try_into().unwrap());
+            if size == 0 {
+                // Not in the RAM yet: the next call takes it.
+                break;
+            }
+            self.ready += size as usize;
+            self.slices = i + 1;
+        }
+        self.ready = self.ready.min(table);
+        // The CPU has not written `dst` since `begin` cleaned it: no line of it is dirty.
+        dcache::written(&self.dst[start..self.ready]);
+    }
+
+    /// The bytes at the start of the output that are done, a whole number of slices, after the
+    /// SPS and PPS of an IDR frame: none of the frame without [`Venc::set_slice_rows`] until it
+    /// ends, then all of it. Stays the same if the frame fails.
+    pub fn ready(&mut self) -> usize {
+        if self.running.is_some() && self.result.is_none() {
+            let status = STATUS.swap(0, Ordering::Acquire);
+            self.status(pac::venc::regs::Swreg1(status));
+        }
+        self.returned = self.ready;
+        self.ready
+    }
+
+    /// Whether the frame ended, done or failed: [`finish`](Self::finish) returns at once.
+    pub fn is_done(&self) -> bool {
+        self.result.is_some()
+    }
+
+    /// [`ready`](Self::ready), and the output up to there.
+    pub fn output(&mut self) -> &[u8] {
+        let ready = self.ready();
+        &self.dst[..ready]
+    }
+
+    /// Wait for more of the frame to be done than [`ready`](Self::ready) last returned, a slice
+    /// or the end, once all of its rows are pushed, and return it. Returns at once once the frame ended, with
+    /// the error it failed with if it failed, and before all rows are pushed, as the encoder
+    /// may be waiting for them.
+    pub async fn wait_ready(&mut self) -> Result<usize, Error> {
+        let before = self.returned;
+        self.ready();
+        while self.result.is_none() && self.ready == before && self.running.is_some() && self.written >= self.rows {
+            self.status(wait::<T>().await);
+        }
+        match self.result {
+            Some(Err(e)) => Err(e),
+            _ => Ok(self.ready()),
         }
     }
 }
@@ -1194,9 +1331,15 @@ fn stream_len(regs: Regs, dst: &[u8], aligned: usize) -> usize {
 /// Start the encoder with `swreg14`, and wait for it.
 async fn run<T: Instance>(swreg14: pac::venc::regs::Swreg14) -> Result<(), Error> {
     let stop = start::<T>(swreg14);
-    let status = wait::<T>().await;
-    core::mem::forget(stop);
-    finish::<T>(status)
+    loop {
+        let status = wait::<T>().await;
+        // With slices, each ends with an interrupt of its own: the frame goes on.
+        if status.irq_slice_ready() && status.0 & !((1 << 0) | (1 << 8)) == 0 {
+            continue;
+        }
+        core::mem::forget(stop);
+        return finish::<T>(status);
+    }
 }
 
 /// Start the encoder with `swreg14`. The guard stops it if dropped.
