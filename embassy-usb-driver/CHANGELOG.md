@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 <!-- next-header -->
 ## Unreleased - ReleaseDate
 
+- Breaking: add `UsbPipe::Reader` and `UsbPipe::into_reader()`, which turn a bulk or isochronous IN pipe into a stream that receives continuously into a ring buffer, so packets aren't lost while the caller is busy. Drivers that can't do this return the new `UsbPipeRequestReader`, which calls `request_in()` for each packet. Add the `UsbPipeReader` trait, the `pipe::IsBulkOrIsochronous` marker, and `PipeError::Unsupported`, for drivers that only stream on some pipes.
+- A `UsbPipeReader` holds the packets `next()` returns until `UsbPipeReader::clear()`, so a caller can keep many received packets in the ring, for example for a DMA to gather them. `UsbPipeRequestReader` holds them one after the other in its ring; its `new()` takes the max packet size.
+
 ## 0.3.0 - 2026-12-07
 
 Significantly reworked driver traits, and high speed and SuperSpeed support.

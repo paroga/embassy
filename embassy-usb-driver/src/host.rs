@@ -1,5 +1,6 @@
 //! USB host driver traits and data types.
 
+use core::marker::PhantomData;
 use core::time::Duration;
 
 use crate::{EndpointInfo, EndpointType, Speed};
@@ -87,6 +88,10 @@ pub enum PipeError {
 
     /// Device disconnected
     Disconnected,
+
+    /// The host driver can't do this transfer on this pipe, for example a single transfer on a
+    /// pipe it only streams on (see [`UsbPipe::into_reader`]).
+    Unsupported,
 }
 
 /// Device has been attached/detached
@@ -229,6 +234,129 @@ pub trait UsbHostAllocator<'d>: Sized + Clone {
     fn device_removed(&self, _addrs: AddressSet) {}
 }
 
+/// Packets received on an IN pipe back to back, into a ring, see [`UsbPipe::into_reader`].
+///
+/// Each [`next`](Self::next) returns one packet; this is not a byte stream like
+/// `embedded_io::Read`.
+pub trait UsbPipeReader {
+    /// Wait for the next packet and return it.
+    ///
+    /// The stream holds the packets it returns: each stays valid, and its slot reserved, until
+    /// [`clear`](Self::clear). So a caller can collect many packets, for example to have a DMA
+    /// gather them; the ring must hold all of them, and those that arrive meanwhile.
+    /// `Err(PipeError::BufferOverflow)` means that the held packets fill the ring: nothing
+    /// more comes in until some are cleared.
+    ///
+    /// Packets that were lost before the next one (a transaction error, a missed service
+    /// interval, a full ring) are reported first, as one `Err(PipeError::BadResponse)` per
+    /// gap; the next call returns the packet. `Err(PipeError::Disconnected)` ends the stream.
+    async fn next(&mut self) -> Result<&[u8], PipeError>;
+
+    /// Free the slots of the packets [`next`](Self::next) returned, except the one it returned
+    /// last if `keep_last`. A caller that takes one packet at a time clears each once done
+    /// with it.
+    ///
+    /// The packets freed must no longer be used: the stream receives into their slots again.
+    fn clear(&mut self, keep_last: bool);
+}
+
+/// [`UsbPipeReader`] for drivers that receive only while the caller waits: each
+/// [`next`](UsbPipeReader::next) call is one [`UsbPipe::request_in`].
+///
+/// It holds the packets until [`UsbPipeReader::clear`] one after the other in `ring`, wrapping
+/// around to its start, each at a multiple of 4 bytes.
+///
+/// `T` and `D` are the type parameters of the pipe: [`pipe::Bulk`] or [`pipe::Isochronous`], and
+/// [`pipe::In`].
+pub struct UsbPipeRequestReader<'r, T: pipe::IsBulkOrIsochronous, D: pipe::IsIn, P: UsbPipe<T, D>> {
+    pipe: P,
+    ring: &'r mut [u8],
+    max_len: usize,
+    /// Held packets, the one `next` returned last included: `count` of them from `head` on.
+    /// The next one goes to `tail` or later.
+    head: usize,
+    tail: usize,
+    count: usize,
+    /// The held packets go on from `head` to the end of the ring, then from its start to `tail`.
+    wrapped: bool,
+    /// Where the packet `next` returned last starts.
+    last: usize,
+    _pipe: PhantomData<(T, D)>,
+}
+
+impl<'r, T: pipe::IsBulkOrIsochronous, D: pipe::IsIn, P: UsbPipe<T, D>> UsbPipeRequestReader<'r, T, D, P> {
+    /// Receive on `pipe` into `ring`. `max_len` is the most bytes a packet can have, the max
+    /// packet size of the endpoint: `ring` must hold as many packets as the caller holds, one
+    /// at least.
+    pub fn new(pipe: P, ring: &'r mut [u8], max_len: usize) -> Self {
+        Self {
+            pipe,
+            ring,
+            max_len,
+            head: 0,
+            tail: 0,
+            count: 0,
+            wrapped: false,
+            last: 0,
+            _pipe: PhantomData,
+        }
+    }
+
+    /// Where the next packet goes: the first room for `max_len` bytes after the held packets.
+    fn room(&mut self) -> Option<usize> {
+        let len = self.ring.len();
+        if self.count == 0 {
+            (self.head, self.tail, self.wrapped) = (0, 0, false);
+            return (self.max_len <= len).then_some(0);
+        }
+        if self.wrapped {
+            return (self.head - self.tail >= self.max_len).then_some(self.tail);
+        }
+        if len - self.tail >= self.max_len {
+            Some(self.tail)
+        } else if self.head >= self.max_len {
+            self.wrapped = true;
+            Some(0)
+        } else {
+            None
+        }
+    }
+}
+
+impl<T: pipe::IsBulkOrIsochronous, D: pipe::IsIn, P: UsbPipe<T, D>> UsbPipeReader
+    for UsbPipeRequestReader<'_, T, D, P>
+{
+    async fn next(&mut self) -> Result<&[u8], PipeError> {
+        let wrapped = self.wrapped;
+        let Some(at) = self.room() else {
+            return Err(PipeError::BufferOverflow);
+        };
+        let n = match self.pipe.request_in(&mut self.ring[at..at + self.max_len]).await {
+            Ok(n) => n.min(self.max_len),
+            Err(e) => {
+                self.wrapped = wrapped;
+                return Err(e);
+            }
+        };
+        if self.count == 0 {
+            self.head = at;
+        }
+        self.count += 1;
+        self.last = at;
+        self.tail = (at + n.next_multiple_of(4)).min(self.ring.len());
+        Ok(&self.ring[at..at + n])
+    }
+
+    fn clear(&mut self, keep_last: bool) {
+        if keep_last && self.count > 0 {
+            // The last packet is the newest: it ends at `tail`, without wrapping.
+            (self.head, self.count, self.wrapped) = (self.last, 1, false);
+        } else {
+            self.count = 0;
+        }
+    }
+}
+
 /// Main USB host controller trait.
 ///
 /// Covers the bus-level operations that must be serialised on a single
@@ -331,6 +459,12 @@ pub mod pipe {
     pub trait IsBulkOrInterrupt: Type {}
     impl IsBulkOrInterrupt for Bulk {}
     impl IsBulkOrInterrupt for Interrupt {}
+
+    /// Trait bound satisfied only by [`Bulk`] or [`Isochronous`] pipes.
+    #[diagnostic::on_unimplemented(message = "This is not a BULK or ISOCHRONOUS pipe")]
+    pub trait IsBulkOrIsochronous: Type {}
+    impl IsBulkOrIsochronous for Bulk {}
+    impl IsBulkOrIsochronous for Isochronous {}
 
     /// Marker trait for the transfer direction of a pipe.
     pub trait Direction: sealed::Sealed + 'static {
@@ -477,6 +611,33 @@ pub trait UsbPipe<T: pipe::Type, D: pipe::Direction> {
     fn reset_data_toggle(&mut self)
     where
         T: pipe::IsBulkOrInterrupt;
+
+    /// Reader of a bulk or isochronous IN pipe, returned by [`into_reader`](Self::into_reader).
+    ///
+    /// Drivers that can't receive without the caller use [`UsbPipeRequestReader`].
+    type Reader<'r>: UsbPipeReader
+    where
+        Self: 'r,
+        T: pipe::IsBulkOrIsochronous,
+        D: pipe::IsIn;
+
+    /// Receive on this isochronous IN pipe continuously, one packet per service interval,
+    /// into the slots of `ring`. A bulk IN pipe can be read the same way, one packet at a time.
+    ///
+    /// [`request_in`](Self::request_in) receives one packet per call, so a packet whose service
+    /// interval passes while the caller is busy is lost. A stream keeps receiving into `ring` in
+    /// the meantime: the caller only has to keep up on average. Drivers divide `ring` into slots
+    /// of one packet each, so it should hold several packets; how many at least, and how much
+    /// room each takes, is up to the driver. A driver that can't receive on its own returns a
+    /// [`UsbPipeRequestReader`], as drivers typically do for bulk pipes.
+    ///
+    /// Reception starts with the first [`UsbPipeReader::next`] call. Dropping the stream stops it
+    /// and frees the pipe.
+    fn into_reader<'r>(self, ring: &'r mut [u8]) -> Result<Self::Reader<'r>, HostError>
+    where
+        Self: Sized + 'r,
+        T: pipe::IsBulkOrIsochronous,
+        D: pipe::IsIn;
 }
 
 #[cfg(test)]

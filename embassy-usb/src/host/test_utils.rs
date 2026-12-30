@@ -3,7 +3,9 @@
 
 use core::cell::RefCell;
 
-use embassy_usb_driver::host::{HostError, PipeError, SplitInfo, TimeoutConfig, UsbHostAllocator, UsbPipe, pipe};
+use embassy_usb_driver::host::{
+    HostError, PipeError, SplitInfo, TimeoutConfig, UsbHostAllocator, UsbPipe, UsbPipeRequestReader, pipe,
+};
 use embassy_usb_driver::{EndpointInfo, Speed};
 use heapless::Deque;
 
@@ -158,10 +160,13 @@ impl<'d> UsbHostAllocator<'d> for MockHost<'d> {
     fn alloc_pipe<T: pipe::Type, D: pipe::Direction>(
         &self,
         _addr: u8,
-        _endpoint: &EndpointInfo,
+        endpoint: &EndpointInfo,
         _split: Option<SplitInfo>,
     ) -> Result<Self::Pipe<T, D>, HostError> {
-        Ok(MockPipe { state: self.state })
+        Ok(MockPipe {
+            state: self.state,
+            max_packet_size: endpoint.max_packet_size,
+        })
     }
 }
 
@@ -169,6 +174,7 @@ impl<'d> UsbHostAllocator<'d> for MockHost<'d> {
 /// implement the CDC ACM line-coding subset used by the class driver.
 pub struct MockPipe<'d> {
     state: &'d MockState,
+    max_packet_size: u16,
 }
 
 impl<T: pipe::Type, D: pipe::Direction> UsbPipe<T, D> for MockPipe<'_> {
@@ -272,5 +278,91 @@ impl<T: pipe::Type, D: pipe::Direction> UsbPipe<T, D> for MockPipe<'_> {
     where
         T: pipe::IsBulkOrInterrupt,
     {
+    }
+
+    type Reader<'r>
+        = UsbPipeRequestReader<'r, T, D, Self>
+    where
+        Self: 'r,
+        T: pipe::IsBulkOrIsochronous,
+        D: pipe::IsIn;
+
+    fn into_reader<'r>(self, ring: &'r mut [u8]) -> Result<Self::Reader<'r>, HostError>
+    where
+        Self: 'r,
+        T: pipe::IsBulkOrIsochronous,
+        D: pipe::IsIn,
+    {
+        let max_len = self.max_packet_size as usize;
+        Ok(UsbPipeRequestReader::new(self, ring, max_len))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use embassy_futures::block_on;
+    use embassy_usb_driver::host::UsbPipeReader;
+    use embassy_usb_driver::{Direction, EndpointAddress, EndpointInterval, EndpointType};
+
+    use super::*;
+
+    type Reader<'r, 'd> = UsbPipeRequestReader<'r, pipe::Isochronous, pipe::In, MockPipe<'d>>;
+
+    fn endpoint(dir: Direction) -> EndpointInfo {
+        EndpointInfo::new(
+            EndpointAddress::from_parts(1, dir),
+            EndpointType::Isochronous,
+            4,
+            EndpointInterval::NONE,
+        )
+    }
+
+    /// Queue `data` as the next packet, receive it, and return where in `ring` it landed.
+    fn recv(out: &mut MockPipe, reader: &mut Reader, ring: usize, data: &[u8]) -> usize {
+        block_on(UsbPipe::<pipe::Bulk, pipe::Out>::request_out(out, data, false)).unwrap();
+        let p = block_on(reader.next()).unwrap();
+        assert_eq!(p, data);
+        p.as_ptr() as usize - ring
+    }
+
+    #[test]
+    fn request_reader_holds_packets() {
+        let state = MockState::new();
+        let host = MockHost::new(&state);
+        let mut out = host
+            .alloc_pipe::<pipe::Bulk, pipe::Out>(1, &endpoint(Direction::Out), None)
+            .unwrap();
+        let pipe = host
+            .alloc_pipe::<pipe::Isochronous, pipe::In>(1, &endpoint(Direction::In), None)
+            .unwrap();
+        let mut ring = [0u8; 16];
+        let r = ring.as_ptr() as usize;
+        let mut reader: Reader = UsbPipeRequestReader::new(pipe, &mut ring, 4);
+
+        // Cleared after each packet: every packet goes to the start.
+        assert_eq!(recv(&mut out, &mut reader, r, b"ab"), 0);
+        reader.clear(false);
+        assert_eq!(recv(&mut out, &mut reader, r, b"cd"), 0);
+
+        // Held: the packet returned before stays, and the next ones follow at multiples of 4.
+        assert_eq!(recv(&mut out, &mut reader, r, b"efg"), 4);
+        assert_eq!(recv(&mut out, &mut reader, r, b"h"), 8);
+        assert_eq!(recv(&mut out, &mut reader, r, b"ijkl"), 12);
+        assert_eq!(block_on(reader.next()), Err(PipeError::BufferOverflow));
+
+        // Keeping the last packet, the next ones wrap around to the start.
+        reader.clear(true);
+        assert_eq!(recv(&mut out, &mut reader, r, b"mn"), 0);
+        assert_eq!(recv(&mut out, &mut reader, r, b"o"), 4);
+        assert_eq!(recv(&mut out, &mut reader, r, b"pq"), 8);
+        assert_eq!(block_on(reader.next()), Err(PipeError::BufferOverflow));
+
+        // Freeing all of them starts over.
+        reader.clear(false);
+        assert_eq!(recv(&mut out, &mut reader, r, b"rs"), 0);
+        assert_eq!(recv(&mut out, &mut reader, r, b"tu"), 4);
+        drop(reader);
+        assert_eq!(&ring[..6], b"rs\0\0tu");
+        assert_eq!(&ring[12..], b"ijkl");
     }
 }
