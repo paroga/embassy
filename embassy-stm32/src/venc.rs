@@ -8,12 +8,13 @@
 //! In H.264 mode, [`H264Mode`], the encoder reads the input picture and the reference frame, and
 //! writes the slice NAL unit, start code included, and the reconstructed frame. It produces a
 //! stream of one reference frame, one slice per frame, IDR and P frames at a QP per frame, see
-//! [`Venc::set_qp`]: constrained baseline with CAVLC, or main with CABAC, see [`Entropy`]. It
-//! writes the SPS and PPS itself, in front of every IDR frame, so a decoder can start at any of
-//! them.
+//! [`Venc::set_qp`]: constrained baseline with CAVLC, or main with CABAC, see [`Entropy`], or high
+//! with the 8x8 transform, see [`H264Options::transform_8x8`]. It writes the SPS and PPS itself,
+//! in front of every IDR frame, so a decoder can start at any of them.
 //!
-//! [`Venc::frame_stats`] tells what the encoder found in the last frame, such as its mean QP and
-//! its squared error.
+//! [`Venc::set_options`] changes the options of the next frames, [`H264Options`]: the deblocking
+//! filter, the 8x8 transform of high profile, and more. [`Venc::frame_stats`] tells what the
+//! encoder found in the last frame, such as its mean QP and its squared error.
 //!
 //! [`Venc::set_slice_rows`] splits each frame into slices of a few macroblock rows, which
 //! [`RowFrame::ready`] hands out as the encoder finishes them, to send a frame while the rest of
@@ -188,6 +189,73 @@ pub enum Entropy {
 /// every QP.
 pub const CABAC_TABLE_LEN: usize = 52 * 2 * 464;
 
+/// The deblocking filter of an H.264 stream.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum Deblocking {
+    /// On, across slice edges too.
+    On,
+    /// Off: sharper, blockier pictures, and a little faster to decode.
+    Off,
+    /// On, but not across slice edges, so that each slice decodes alone.
+    OffAtSliceEdges,
+}
+
+/// Options of an H.264 encoder that may change from one frame to the next, see
+/// [`Venc::set_options`]. Those in the SPS or PPS, `chroma_qp_offset`, `constrained_intra` and
+/// `transform_8x8`, make the next frame an IDR frame when they change. The defaults are what an
+/// encoder starts with.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct H264Options {
+    /// The deblocking filter.
+    pub deblocking: Deblocking,
+    /// Its `slice_alpha_c0_offset_div2`, -6..=6: higher filters more edges.
+    pub deblock_alpha: i8,
+    /// Its `slice_beta_offset_div2`, -6..=6: higher filters more edges.
+    pub deblock_beta: i8,
+    /// The QP of the chroma relative to the luma's, `chroma_qp_index_offset`, -12..=12: higher
+    /// spends fewer bits on colour.
+    pub chroma_qp_offset: i8,
+    /// Constrained intra prediction: intra macroblocks don't predict from inter ones, so that
+    /// an error in one frame spreads less into the next.
+    pub constrained_intra: bool,
+    /// The 8x8 transform besides the 4x4 one, a high profile stream: some percent smaller at the
+    /// same QP, for decoders that take high profile.
+    pub transform_8x8: bool,
+    /// Motion vectors in quarter pixels; else whole pixels only, faster but larger.
+    pub quarter_pel: bool,
+}
+
+impl Default for H264Options {
+    fn default() -> Self {
+        Self {
+            deblocking: Deblocking::On,
+            deblock_alpha: -2,
+            deblock_beta: 3,
+            chroma_qp_offset: 2,
+            constrained_intra: false,
+            transform_8x8: false,
+            quarter_pel: true,
+        }
+    }
+}
+
+impl H264Options {
+    fn is_valid(&self) -> bool {
+        (-6..=6).contains(&self.deblock_alpha)
+            && (-6..=6).contains(&self.deblock_beta)
+            && (-12..=12).contains(&self.chroma_qp_offset)
+    }
+
+    /// Whether `other` has the same SPS and PPS.
+    fn same_headers(&self, other: &Self) -> bool {
+        self.chroma_qp_offset == other.chroma_qp_offset
+            && self.constrained_intra == other.constrained_intra
+            && self.transform_8x8 == other.transform_8x8
+    }
+}
+
 /// What the encoder found in the last frame, see [`Venc::frame_stats`].
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -277,6 +345,7 @@ pub struct H264Mode<'b> {
     intra: bool,
     /// Macroblock rows per slice, 0 for one slice per frame.
     slice_rows: u8,
+    opts: H264Options,
     stats: FrameStats,
     _buffers: PhantomData<&'b mut [u8]>,
 }
@@ -433,6 +502,7 @@ impl<'b> H264Mode<'b> {
             need_idr: true,
             intra,
             slice_rows: 0,
+            opts: H264Options::default(),
             stats: FrameStats::default(),
             _buffers: PhantomData,
         })
@@ -574,11 +644,13 @@ impl<'b> H264Mode<'b> {
             FrameType::Idr => 0,
             FrameType::P => self.frame_num,
         };
+        let o = &self.opts;
         regs.swreg16().write(|w| {
             w.set_pic_init_qp(self.cfg.qp);
-            w.set_slice_alpha((SLICE_ALPHA_DIV2 as u8) & 0xF);
-            w.set_slice_beta((SLICE_BETA_DIV2 as u8) & 0xF);
-            w.set_chroma_qp((CHROMA_QP_OFFSET as u8) & 0x1F);
+            w.set_slice_alpha((o.deblock_alpha as u8) & 0xF);
+            w.set_slice_beta((o.deblock_beta as u8) & 0xF);
+            w.set_chroma_qp((o.chroma_qp_offset as u8) & 0x1F);
+            w.set_constr_ip(o.constrained_intra);
             w.set_idr_pic_id(self.idr_pic_id);
         });
         regs.swreg17().write(|w| {
@@ -591,6 +663,13 @@ impl<'b> H264Mode<'b> {
             // The tables of cabac_init_idc 0, which the encoder writes into the slice headers.
             w.set_cabac_init_idc(0);
             w.set_slice_size(self.slice_rows);
+            w.set_transform8x8(o.transform_8x8);
+            w.set_disable_qpmv(!o.quarter_pel);
+            w.set_deblocking(match o.deblocking {
+                Deblocking::On => 0,
+                Deblocking::Off => 1,
+                Deblocking::OffAtSliceEdges => 2,
+            });
             if self.cfg.entropy == Entropy::Cabac {
                 // entropy_coding_mode, not in the PAC.
                 w.0 |= 1 << 18;
@@ -656,18 +735,30 @@ impl<'b> H264Mode<'b> {
 
     fn write_sps(&self, w: &mut Writer) -> Result<(), Error> {
         let mut b = Bits::new();
-        match self.cfg.entropy {
-            Entropy::Cavlc => {
+        let high = self.opts.transform_8x8;
+        match (high, self.cfg.entropy) {
+            (true, _) => {
+                b.put(100, 8); // profile_idc: high
+                b.put(0, 8); // constraint_set flags
+            }
+            (false, Entropy::Cavlc) => {
                 b.put(66, 8); // profile_idc: baseline
                 b.put(0b1110_0000, 8); // constraint_set0..2: constrained baseline
             }
-            Entropy::Cabac => {
+            (false, Entropy::Cabac) => {
                 b.put(77, 8); // profile_idc: main
                 b.put(0b0100_0000, 8); // constraint_set1
             }
         }
         b.put(self.level as u32, 8);
         b.ue(0); // seq_parameter_set_id
+        if high {
+            b.ue(1); // chroma_format_idc: 4:2:0
+            b.ue(0); // bit_depth_luma_minus8
+            b.ue(0); // bit_depth_chroma_minus8
+            b.put(0, 1); // qpprime_y_zero_transform_bypass_flag
+            b.put(0, 1); // seq_scaling_matrix_present_flag
+        }
         b.ue(12); // log2_max_frame_num_minus4: the encoder writes frame_num with 16 bits
         b.ue(2); // pic_order_cnt_type: output order is decoding order
         b.ue(1); // max_num_ref_frames
@@ -721,10 +812,15 @@ impl<'b> H264Mode<'b> {
         b.put(0, 2); // weighted_bipred_idc
         b.se(self.cfg.qp as i32 - 26); // pic_init_qp_minus26
         b.se(0); // pic_init_qs_minus26
-        b.se(CHROMA_QP_OFFSET);
+        b.se(self.opts.chroma_qp_offset as i32);
         b.put(1, 1); // deblocking_filter_control_present_flag
-        b.put(0, 1); // constrained_intra_pred_flag
+        b.put(self.opts.constrained_intra as u32, 1); // constrained_intra_pred_flag
         b.put(0, 1); // redundant_pic_cnt_present_flag
+        if self.opts.transform_8x8 {
+            b.put(1, 1); // transform_8x8_mode_flag
+            b.put(0, 1); // pic_scaling_matrix_present_flag
+            b.se(self.opts.chroma_qp_offset as i32); // second_chroma_qp_index_offset
+        }
         b.trailing();
         w.nal(0x28, b.bytes())
     }
@@ -791,6 +887,24 @@ impl<'d, 'b, T: Instance> Venc<'d, T, H264Mode<'b>> {
             return Err(Error::InvalidConfig);
         }
         self.mode.slice_rows = rows;
+        Ok(())
+    }
+
+    /// The options of the next frames.
+    pub fn options(&self) -> &H264Options {
+        &self.mode.opts
+    }
+
+    /// Change the options of the next frames. A change of the SPS or PPS makes the next frame an
+    /// IDR frame.
+    pub fn set_options(&mut self, opts: H264Options) -> Result<(), Error> {
+        if !opts.is_valid() {
+            return Err(Error::InvalidConfig);
+        }
+        if !opts.same_headers(&self.mode.opts) {
+            self.mode.need_idr = true;
+        }
+        self.mode.opts = opts;
         Ok(())
     }
 
@@ -1634,12 +1748,6 @@ impl<T: Instance> Drop for StopOnDrop<T> {
         regs.swreg14().write(|_| {});
     }
 }
-
-/// `chroma_qp_index_offset` of the PPS.
-const CHROMA_QP_OFFSET: i32 = 2;
-/// Deblocking filter offsets of the slice headers, halved.
-const SLICE_ALPHA_DIV2: i8 = -2;
-const SLICE_BETA_DIV2: i8 = 3;
 
 /// The smallest level that allows frames of `mb_w` x `mb_h` macroblocks at `fps`.
 fn level(mb_w: u32, mb_h: u32, fps: u32) -> Option<u8> {
