@@ -431,6 +431,11 @@ name = "venc"
 path = "src/bin/venc.rs"
 required-features = [ "venc",]
 
+[[bin]]
+name = "venc_jpeg"
+path = "src/bin/venc_jpeg.rs"
+required-features = [ "jpeg", "venc",]
+
 # END TESTS
 
 [profile.dev]
