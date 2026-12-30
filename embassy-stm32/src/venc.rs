@@ -13,9 +13,9 @@
 //! in front of every IDR frame, so a decoder can start at any of them.
 //!
 //! [`Venc::set_options`] changes the options of the next frames, [`H264Options`]: the deblocking
-//! filter, the 8x8 transform of high profile, cyclic intra refresh, an intra area, and more.
-//! [`Venc::frame_stats`] tells what the encoder found in the last frame, such as its mean QP and
-//! its squared error.
+//! filter, the 8x8 transform of high profile, cyclic intra refresh, an intra area and regions of
+//! interest, QPs per macroblock, and more. [`Venc::frame_stats`] tells what the encoder found in
+//! the last frame, such as its mean QP and its squared error.
 //!
 //! [`Venc::set_slice_rows`] splits each frame into slices of a few macroblock rows, which
 //! [`RowFrame::ready`] hands out as the encoder finishes them, to send a frame while the rest of
@@ -255,6 +255,18 @@ pub struct H264Options {
     pub cir_start: u16,
     /// Macroblocks that are intra in every frame, if any.
     pub intra_area: Option<MbArea>,
+    /// Regions of interest, each with a QP lower by 0..=15 than the frame's: better quality
+    /// there.
+    pub roi: [Option<(MbArea, u8)>; 2],
+    /// Rate control per macroblock: the encoder moves each macroblock's QP by up to this from the
+    /// frame's, more bits where the picture is complex and fewer where it is flat. Off with 0,
+    /// at most 15.
+    pub mb_qp_range: u8,
+    /// QP change, -8..=7, of the macroblocks with little detail, whose mean absolute deviation
+    /// is below `mad_threshold`: positive saves bits on flat ones. Off with 0.
+    pub mad_qp_delta: i8,
+    /// The threshold of `mad_qp_delta`, 0..=63.
+    pub mad_threshold: u8,
 }
 
 impl Default for H264Options {
@@ -270,6 +282,10 @@ impl Default for H264Options {
             cir_interval: 0,
             cir_start: 0,
             intra_area: None,
+            roi: [None; 2],
+            mb_qp_range: 0,
+            mad_qp_delta: 0,
+            mad_threshold: 16,
         }
     }
 }
@@ -279,6 +295,10 @@ impl H264Options {
         (-6..=6).contains(&self.deblock_alpha)
             && (-6..=6).contains(&self.deblock_beta)
             && (-12..=12).contains(&self.chroma_qp_offset)
+            && self.roi.iter().flatten().all(|&(_, d)| d <= 15)
+            && self.mb_qp_range <= 15
+            && (-8..=7).contains(&self.mad_qp_delta)
+            && self.mad_threshold <= 63
     }
 
     /// Whether `other` has the same SPS and PPS.
@@ -300,6 +320,8 @@ pub struct FrameStats {
     /// The sum of the squared luma errors of 13x13 pixels of each macroblock, for the PSNR:
     /// `10 log10(255² 169 mbs / squared_error)`.
     pub squared_error: u32,
+    /// Macroblocks with less detail than the threshold of [`H264Options::mad_qp_delta`].
+    pub low_mad_mbs: u32,
 }
 
 /// What the encoder is built with: the configuration registers, see
@@ -633,6 +655,10 @@ impl<'b> H264Mode<'b> {
             mbs: self.mb_w * self.mb_h,
             qp_sum: regs.swreg25().read().qp_sum() * 2,
             squared_error: regs.squared_error().read(),
+            // Each threshold counts those that are not below the next.
+            low_mad_mbs: regs.swreg38().read().mad_count() as u32
+                + regs.swreg237().read().mad_count2() as u32
+                + regs.swreg238().read().mad_count3() as u32,
         };
         if !self.intra {
             self.reference = 1 - self.reference;
@@ -718,13 +744,29 @@ impl<'b> H264Mode<'b> {
             w.set_inter_favor(p.inter_favor);
             w.set_skip_penalty(p.skip_penalty);
         });
-        regs.swreg25().write(|w| w.set_mad_threshold(16));
-        regs.swreg237().write(|w| w.set_mad_threshold2(8));
-        regs.swreg238().write(|w| w.set_mad_threshold3(4));
+        // Within 0..=51 together with the frame's QP.
+        let mad_qp_delta = o.mad_qp_delta.clamp(-(qp as i8), 51 - qp as i8);
+        regs.swreg25().write(|w| {
+            w.set_mad_threshold(o.mad_threshold);
+            w.set_mad_qp_delta((mad_qp_delta as u8) & 0xF);
+        });
+        // The second and third threshold, for flatter macroblocks yet: the same change.
+        regs.swreg237().write(|w| {
+            w.set_mad_threshold2(o.mad_threshold / 2);
+            w.set_mad_qp_delta2(mad_qp_delta as u8);
+        });
+        regs.swreg238().write(|w| {
+            w.set_mad_threshold3(o.mad_threshold / 4);
+            w.set_mad_qp_delta3(mad_qp_delta as u8);
+        });
+        // The QPs the macroblocks may take: the frame's, unless an option moves them.
+        let roi_max = o.roi.iter().flatten().map(|&(_, d)| d).max().unwrap_or(0);
+        let below = o.mb_qp_range.max(roi_max).max((-o.mad_qp_delta).max(0) as u8);
+        let above = o.mb_qp_range.max(o.mad_qp_delta.max(0) as u8);
         regs.swreg27().write(|w| {
             w.set_qp(qp);
-            w.set_min_qp(qp);
-            w.set_max_qp(qp);
+            w.set_min_qp(qp.saturating_sub(below));
+            w.set_max_qp((qp + above).min(51));
         });
         // The last column and row, not those after. Areas outside the picture, all ones, are off.
         let area = |a: Option<MbArea>| match a {
@@ -738,12 +780,13 @@ impl<'b> H264Mode<'b> {
             w.set_cir_start(if o.cir_interval == 0 { 0 } else { o.cir_start });
             w.set_cir_interval(o.cir_interval);
         });
-        // No regions of interest.
-        for i in 0..2 {
-            regs.roi(i).write_value(pac::venc::regs::Roi(area(None)));
+        for (i, roi) in o.roi.iter().enumerate() {
+            regs.roi(i).write_value(pac::venc::regs::Roi(area(roi.map(|(a, _)| a))));
         }
         regs.swreg36().write(|w| w.set_h264_long_term_penalty(p.long_term));
         regs.swreg62().write(|w| {
+            w.set_roi1_delta_qp(o.roi[0].map_or(0, |(_, d)| d.min(qp)));
+            w.set_roi2_delta_qp(o.roi[1].map_or(0, |(_, d)| d.min(qp)));
             w.set_zero_mv_favor(10);
             w.set_mvc_view_id(1);
             w.set_mvc_anchor_pic_flag(frame_num == 1);
@@ -762,10 +805,11 @@ impl<'b> H264Mode<'b> {
             seg.split_penalty1().write(|w| w.set_dmv_penalty_qp(p.dmv_qp));
         }
         regs.swreg297().write(|w| {
-            w.set_mbrc_qp_delta_range(10);
+            w.set_mbrc_qp_delta_range(if o.mb_qp_range > 0 { o.mb_qp_range } else { 10 });
             w.set_mb_rc_slice_qp_offset((slice_qp_offset(qp) as u8) & 0x3F);
         });
         regs.swreg410().write(|w| {
+            w.set_mbrc_enable((o.mb_qp_range > 0) as u8);
             w.set_mb_complexity_offset(match kind {
                 FrameType::Idr => 17,
                 FrameType::P => 15,
