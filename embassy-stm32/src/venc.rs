@@ -7,9 +7,9 @@
 //!
 //! In H.264 mode, [`H264Mode`], the encoder reads the input picture and the reference frame, and
 //! writes the slice NAL unit, start code included, and the reconstructed frame. It produces a
-//! constrained baseline stream of one reference frame, one slice per frame, IDR and P frames at a
-//! fixed QP. It writes the SPS and PPS itself, in front of every IDR frame, so a decoder can start
-//! at any of them.
+//! stream of one reference frame, one slice per frame, IDR and P frames at a fixed QP: constrained
+//! baseline with CAVLC, or main with CABAC, see [`Entropy`]. It writes the SPS and PPS itself, in
+//! front of every IDR frame, so a decoder can start at any of them.
 //!
 //! [`Venc::new_h264_intra`] makes an encoder of IDR frames only, which needs no reference frames.
 //!
@@ -131,6 +131,23 @@ pub enum FrameType {
     P,
 }
 
+/// Entropy coding of an H.264 stream.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum Entropy {
+    /// CAVLC: a constrained baseline stream, which every decoder takes.
+    Cavlc,
+    /// CABAC: a main profile stream, about a sixth smaller at the same QP. The encoder takes a
+    /// little longer, more so the more bits it writes, and its buffer holds the CABAC context
+    /// tables, [`CABAC_TABLE_LEN`] bytes.
+    Cabac,
+}
+
+/// Bytes of the CABAC context tables in the buffer of an [`H264Mode`] encoder with
+/// [`Entropy::Cabac`]: a byte per context, 464 of them (460 used), for I and P slices, at
+/// every QP.
+pub const CABAC_TABLE_LEN: usize = 52 * 2 * 464;
+
 /// What the encoder is built with: the configuration registers, see
 /// [`Venc::hardware_config`].
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -163,6 +180,8 @@ pub struct H264Config {
     pub qp: u8,
     /// QP of the IDR frames relative to `qp`.
     pub intra_qp_delta: i8,
+    /// Entropy coding, and with it the profile.
+    pub entropy: Entropy,
 }
 
 impl Default for H264Config {
@@ -174,6 +193,7 @@ impl Default for H264Config {
             fps_den: 1,
             qp: 26,
             intra_qp_delta: -3,
+            entropy: Entropy::Cavlc,
         }
     }
 }
@@ -191,6 +211,8 @@ pub struct H264Mode<'b> {
     reference: usize,
     /// The macroblock info of the last frame.
     mb_info: u32,
+    /// The CABAC context tables, with [`Entropy::Cabac`]; else memory the encoder may read.
+    cabac_ctx: u32,
     frame_num: u16,
     idr_pic_id: u8,
     /// No frame has been encoded since the last error: the next one must be an IDR frame.
@@ -270,18 +292,18 @@ impl<'d, T: Instance, M: Mode> Drop for Venc<'d, T, M> {
 impl<'b> H264Mode<'b> {
     /// Bytes of the reference buffer for a `width` x `height` stream: two reconstructed
     /// frames in the encoder's own 4:2:0 layout, and the macroblock info of a frame, rounded up
-    /// to a cache line.
-    pub const fn buffer_len(width: u16, height: u16) -> usize {
+    /// to a cache line, then with [`Entropy::Cabac`] the CABAC context tables.
+    pub const fn buffer_len(width: u16, height: u16, entropy: Entropy) -> usize {
         let mbs = (width as usize).div_ceil(16) * (height as usize).div_ceil(16);
-        (mbs * (2 * 384 + MB_INFO_LEN)).next_multiple_of(CACHE_LINE)
+        (mbs * (2 * 384 + MB_INFO_LEN)).next_multiple_of(CACHE_LINE) + cabac_len(entropy)
     }
 
     /// Bytes of the buffer of an encoder of IDR frames only, see
     /// [`new_h264_intra`](Venc::new_h264_intra): the macroblock info of a frame, rounded up to a
-    /// cache line.
-    pub const fn intra_buffer_len(width: u16, height: u16) -> usize {
+    /// cache line, then with [`Entropy::Cabac`] the CABAC context tables.
+    pub const fn intra_buffer_len(width: u16, height: u16, entropy: Entropy) -> usize {
         let mbs = (width as usize).div_ceil(16) * (height as usize).div_ceil(16);
-        (mbs * MB_INFO_LEN).next_multiple_of(CACHE_LINE)
+        (mbs * MB_INFO_LEN).next_multiple_of(CACHE_LINE) + cabac_len(entropy)
     }
 
     /// Check `cfg`, and set up `buffers` for it, before the encoder is set up.
@@ -306,8 +328,8 @@ impl<'b> H264Mode<'b> {
         }
         let level = level(mb_w, mb_h, cfg.fps_num.div_ceil(cfg.fps_den)).ok_or(Error::InvalidConfig)?;
         let need = match intra {
-            false => Self::buffer_len(cfg.width, cfg.height),
-            true => Self::intra_buffer_len(cfg.width, cfg.height),
+            false => Self::buffer_len(cfg.width, cfg.height, cfg.entropy),
+            true => Self::intra_buffer_len(cfg.width, cfg.height, cfg.entropy),
         };
         let base = buffers.as_ptr() as u32;
         if buffers.len() < need || base as usize % CACHE_LINE != 0 {
@@ -326,6 +348,14 @@ impl<'b> H264Mode<'b> {
         // The encoder reads the macroblock info of the last frame, before it wrote any: start
         // from zeros, so that the stream doesn't depend on what the buffer held.
         buffers[(mb_info - base) as usize..need].fill(0);
+        let tables = need - cabac_len(cfg.entropy);
+        let cabac_ctx = match cfg.entropy {
+            Entropy::Cavlc => rec[0].0,
+            Entropy::Cabac => {
+                cabac_tables(&mut buffers[tables..need]);
+                base + tables as u32
+            }
+        };
         // The encoder writes these behind the cache's back: drop what the cache holds of them.
         dcache::clean_invalidate(&buffers[..need]);
 
@@ -336,6 +366,7 @@ impl<'b> H264Mode<'b> {
             mb_h,
             rec,
             mb_info,
+            cabac_ctx,
             reference: 1,
             frame_num: 0,
             idr_pic_id: 0,
@@ -384,10 +415,9 @@ impl<'b> H264Mode<'b> {
         regs.h264_base_ref_chr2().write_value(reference.1);
         regs.base_rec_lum().write_value(rec.0);
         regs.base_rec_chr().write_value(rec.1);
-        // CABAC contexts and the segment map are unused, but the encoder may fetch them: point
-        // them at memory it can read. The segment map's base is SWREG71, JPEG's 8th luma
-        // quantization register.
-        regs.base_cabac_ctx().write_value(rec.0);
+        regs.base_cabac_ctx().write_value(self.cabac_ctx);
+        // The segment map is unused, but the encoder may fetch it: point it at memory it can
+        // read. Its base is SWREG71, JPEG's 8th luma quantization register.
         regs.jpeg_quant_luma(7).write_value(rec.0);
         // The encoder writes the info of every macroblock there, MV_WRITE or not, and reads
         // that of the last frame back: the stream depends on it.
@@ -461,6 +491,12 @@ impl<'b> H264Mode<'b> {
         regs.swreg18().write(|w| {
             w.set_ip_intra16_favor(p.intra16_favor);
             w.set_inter4_restrict(self.level >= 31);
+            // The tables of cabac_init_idc 0, which the encoder writes into the slice headers.
+            w.set_cabac_init_idc(0);
+            if self.cfg.entropy == Entropy::Cabac {
+                // entropy_coding_mode, not in the PAC.
+                w.0 |= 1 << 18;
+            }
         });
         regs.swreg19().write(|w| {
             w.set_split_mv(true);
@@ -522,8 +558,16 @@ impl<'b> H264Mode<'b> {
 
     fn write_sps(&self, w: &mut Writer) -> Result<(), Error> {
         let mut b = Bits::new();
-        b.put(66, 8); // profile_idc: baseline
-        b.put(0b1110_0000, 8); // constraint_set0..2: constrained baseline
+        match self.cfg.entropy {
+            Entropy::Cavlc => {
+                b.put(66, 8); // profile_idc: baseline
+                b.put(0b1110_0000, 8); // constraint_set0..2: constrained baseline
+            }
+            Entropy::Cabac => {
+                b.put(77, 8); // profile_idc: main
+                b.put(0b0100_0000, 8); // constraint_set1
+            }
+        }
         b.put(self.level as u32, 8);
         b.ue(0); // seq_parameter_set_id
         b.ue(12); // log2_max_frame_num_minus4: the encoder writes frame_num with 16 bits
@@ -570,7 +614,7 @@ impl<'b> H264Mode<'b> {
         let mut b = Bits::new();
         b.ue(0); // pic_parameter_set_id
         b.ue(0); // seq_parameter_set_id
-        b.put(0, 1); // entropy_coding_mode_flag: CAVLC
+        b.put((self.cfg.entropy == Entropy::Cabac) as u32, 1); // entropy_coding_mode_flag
         b.put(0, 1); // bottom_field_pic_order_in_frame_present_flag
         b.ue(0); // num_slice_groups_minus1
         b.ue(0); // num_ref_idx_l0_default_active_minus1
@@ -921,6 +965,161 @@ fn quant_words(table: &[u8; 64]) -> [u32; 16] {
 
 /// Bytes of macroblock info that the encoder writes per macroblock.
 const MB_INFO_LEN: usize = 48;
+
+/// Bytes of the CABAC context tables in the buffer with `entropy`.
+const fn cabac_len(entropy: Entropy) -> usize {
+    match entropy {
+        Entropy::Cavlc => 0,
+        Entropy::Cabac => CABAC_TABLE_LEN,
+    }
+}
+
+/// The CABAC context tables into `dst`, [`CABAC_TABLE_LEN`] bytes: for each QP, those of I
+/// slices then those of P slices, 464 bytes each, a context's pStateIdx << 1 | valMPS
+/// (H.264 9.3.1.1). The encoder reads them as 64-bit big-endian words.
+fn cabac_tables(dst: &mut [u8]) {
+    for qp in 0..52 {
+        for (j, init) in [&CABAC_I, &CABAC_P].into_iter().enumerate() {
+            for (i, &[m, n]) in init.iter().enumerate() {
+                let state = (((m as i32 * qp) >> 4) + n as i32).clamp(1, 126);
+                let ctx = match state {
+                    ..=63 => (63 - state) << 1,
+                    _ => (state - 64) << 1 | 1,
+                };
+                let at = qp as usize * 2 * 464 + j * 464 + i;
+                dst[at ^ 7] = ctx as u8;
+            }
+        }
+    }
+}
+
+/// CABAC context init `[m, n]` of I slices, ctxIdx 0..460 (H.264 tables 9-12 to 9-24); ctxIdx
+/// 11..=59, and 276, are not used in them.
+#[rustfmt::skip]
+const CABAC_I: [[i8; 2]; 460] = [
+    [20, -15], [2, 54], [3, 74], [20, -15], [2, 54], [3, 74], [-28, 127], [-23, 104], // 0
+    [-6, 53], [-1, 54], [7, 51], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], // 8
+    [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], // 16
+    [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], // 24
+    [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], // 32
+    [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], // 40
+    [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], // 48
+    [0, 0], [0, 0], [0, 0], [0, 0], [0, 41], [0, 63], [0, 63], [0, 63], // 56
+    [-9, 83], [4, 86], [0, 97], [-7, 72], [13, 41], [3, 62], [0, 11], [1, 55], // 64
+    [0, 69], [-17, 127], [-13, 102], [0, 82], [-7, 74], [-21, 107], [-27, 127], [-31, 127], // 72
+    [-24, 127], [-18, 95], [-27, 127], [-21, 114], [-30, 127], [-17, 123], [-12, 115], [-16, 122], // 80
+    [-11, 115], [-12, 63], [-2, 68], [-15, 84], [-13, 104], [-3, 70], [-8, 93], [-10, 90], // 88
+    [-30, 127], [-1, 74], [-6, 97], [-7, 91], [-20, 127], [-4, 56], [-5, 82], [-7, 76], // 96
+    [-22, 125], [-7, 93], [-11, 87], [-3, 77], [-5, 71], [-4, 63], [-4, 68], [-12, 84], // 104
+    [-7, 62], [-7, 65], [8, 61], [5, 56], [-2, 66], [1, 64], [0, 61], [-2, 78], // 112
+    [1, 50], [7, 52], [10, 35], [0, 44], [11, 38], [1, 45], [0, 46], [5, 44], // 120
+    [31, 17], [1, 51], [7, 50], [28, 19], [16, 33], [14, 62], [-13, 108], [-15, 100], // 128
+    [-13, 101], [-13, 91], [-12, 94], [-10, 88], [-16, 84], [-10, 86], [-7, 83], [-13, 87], // 136
+    [-19, 94], [1, 70], [0, 72], [-5, 74], [18, 59], [-8, 102], [-15, 100], [0, 95], // 144
+    [-4, 75], [2, 72], [-11, 75], [-3, 71], [15, 46], [-13, 69], [0, 62], [0, 65], // 152
+    [21, 37], [-15, 72], [9, 57], [16, 54], [0, 62], [12, 72], [24, 0], [15, 9], // 160
+    [8, 25], [13, 18], [15, 9], [13, 19], [10, 37], [12, 18], [6, 29], [20, 33], // 168
+    [15, 30], [4, 45], [1, 58], [0, 62], [7, 61], [12, 38], [11, 45], [15, 39], // 176
+    [11, 42], [13, 44], [16, 45], [12, 41], [10, 49], [30, 34], [18, 42], [10, 55], // 184
+    [17, 51], [17, 46], [0, 89], [26, -19], [22, -17], [26, -17], [30, -25], [28, -20], // 192
+    [33, -23], [37, -27], [33, -23], [40, -28], [38, -17], [33, -11], [40, -15], [41, -6], // 200
+    [38, 1], [41, 17], [30, -6], [27, 3], [26, 22], [37, -16], [35, -4], [38, -8], // 208
+    [38, -3], [37, 3], [38, 5], [42, 0], [35, 16], [39, 22], [14, 48], [27, 37], // 216
+    [21, 60], [12, 68], [2, 97], [-3, 71], [-6, 42], [-5, 50], [-3, 54], [-2, 62], // 224
+    [0, 58], [1, 63], [-2, 72], [-1, 74], [-9, 91], [-5, 67], [-5, 27], [-3, 39], // 232
+    [-2, 44], [0, 46], [-16, 64], [-8, 68], [-10, 78], [-6, 77], [-10, 86], [-12, 92], // 240
+    [-15, 55], [-10, 60], [-6, 62], [-4, 65], [-12, 73], [-8, 76], [-7, 80], [-9, 88], // 248
+    [-17, 110], [-11, 97], [-20, 84], [-11, 79], [-6, 73], [-4, 74], [-13, 86], [-13, 96], // 256
+    [-11, 97], [-19, 117], [-8, 78], [-5, 33], [-4, 48], [-2, 53], [-3, 62], [-13, 71], // 264
+    [-10, 79], [-12, 86], [-13, 90], [-14, 97], [0, 0], [-6, 93], [-6, 84], [-8, 79], // 272
+    [0, 66], [-1, 71], [0, 62], [-2, 60], [-2, 59], [-5, 75], [-3, 62], [-4, 58], // 280
+    [-9, 66], [-1, 79], [0, 71], [3, 68], [10, 44], [-7, 62], [15, 36], [14, 40], // 288
+    [16, 27], [12, 29], [1, 44], [20, 36], [18, 32], [5, 42], [1, 48], [10, 62], // 296
+    [17, 46], [9, 64], [-12, 104], [-11, 97], [-16, 96], [-7, 88], [-8, 85], [-7, 85], // 304
+    [-9, 85], [-13, 88], [4, 66], [-3, 77], [-3, 76], [-6, 76], [10, 58], [-1, 76], // 312
+    [-1, 83], [-7, 99], [-14, 95], [2, 95], [0, 76], [-5, 74], [0, 70], [-11, 75], // 320
+    [1, 68], [0, 65], [-14, 73], [3, 62], [4, 62], [-1, 68], [-13, 75], [11, 55], // 328
+    [5, 64], [12, 70], [15, 6], [6, 19], [7, 16], [12, 14], [18, 13], [13, 11], // 336
+    [13, 15], [15, 16], [12, 23], [13, 23], [15, 20], [14, 26], [14, 44], [17, 40], // 344
+    [17, 47], [24, 17], [21, 21], [25, 22], [31, 27], [22, 29], [19, 35], [14, 50], // 352
+    [10, 57], [7, 63], [-2, 77], [-4, 82], [-3, 94], [9, 69], [-12, 109], [36, -35], // 360
+    [36, -34], [32, -26], [37, -30], [44, -32], [34, -18], [34, -15], [40, -15], [33, -7], // 368
+    [35, -5], [33, 0], [38, 2], [33, 13], [23, 35], [13, 58], [29, -3], [26, 0], // 376
+    [22, 30], [31, -7], [35, -15], [34, -3], [34, 3], [36, -1], [34, 5], [32, 11], // 384
+    [35, 5], [34, 12], [39, 11], [30, 29], [34, 26], [29, 39], [19, 66], [31, 21], // 392
+    [31, 31], [25, 50], [-17, 120], [-20, 112], [-18, 114], [-11, 85], [-15, 92], [-14, 89], // 400
+    [-26, 71], [-15, 81], [-14, 80], [0, 68], [-14, 70], [-24, 56], [-23, 68], [-24, 50], // 408
+    [-11, 74], [23, -13], [26, -13], [40, -15], [49, -14], [44, 3], [45, 6], [44, 34], // 416
+    [33, 54], [19, 82], [-3, 75], [-1, 23], [1, 34], [1, 43], [0, 54], [-2, 55], // 424
+    [0, 61], [1, 64], [0, 68], [-9, 92], [-14, 106], [-13, 97], [-15, 90], [-12, 90], // 432
+    [-18, 88], [-10, 73], [-9, 79], [-14, 86], [-10, 73], [-10, 70], [-10, 69], [-5, 66], // 440
+    [-9, 64], [-5, 58], [2, 59], [21, -10], [24, -11], [28, -8], [28, -1], [29, 3], // 448
+    [29, 9], [35, 20], [29, 36], [14, 67], // 456
+];
+
+/// CABAC context init `[m, n]` of P slices with cabac_init_idc 0, ctxIdx 0..460 (H.264
+/// tables 9-12 to 9-24); ctxIdx 276 has none.
+#[rustfmt::skip]
+const CABAC_P: [[i8; 2]; 460] = [
+    [20, -15], [2, 54], [3, 74], [20, -15], [2, 54], [3, 74], [-28, 127], [-23, 104], // 0
+    [-6, 53], [-1, 54], [7, 51], [23, 33], [23, 2], [21, 0], [1, 9], [0, 49], // 8
+    [-37, 118], [5, 57], [-13, 78], [-11, 65], [1, 62], [12, 49], [-4, 73], [17, 50], // 16
+    [18, 64], [9, 43], [29, 0], [26, 67], [16, 90], [9, 104], [-46, 127], [-20, 104], // 24
+    [1, 67], [-13, 78], [-11, 65], [1, 62], [-6, 86], [-17, 95], [-6, 61], [9, 45], // 32
+    [-3, 69], [-6, 81], [-11, 96], [6, 55], [7, 67], [-5, 86], [2, 88], [0, 58], // 40
+    [-3, 76], [-10, 94], [5, 54], [4, 69], [-3, 81], [0, 88], [-7, 67], [-5, 74], // 48
+    [-4, 74], [-5, 80], [-7, 72], [1, 58], [0, 41], [0, 63], [0, 63], [0, 63], // 56
+    [-9, 83], [4, 86], [0, 97], [-7, 72], [13, 41], [3, 62], [0, 45], [-4, 78], // 64
+    [-3, 96], [-27, 126], [-28, 98], [-25, 101], [-23, 67], [-28, 82], [-20, 94], [-16, 83], // 72
+    [-22, 110], [-21, 91], [-18, 102], [-13, 93], [-29, 127], [-7, 92], [-5, 89], [-7, 96], // 80
+    [-13, 108], [-3, 46], [-1, 65], [-1, 57], [-9, 93], [-3, 74], [-9, 92], [-8, 87], // 88
+    [-23, 126], [5, 54], [6, 60], [6, 59], [6, 69], [-1, 48], [0, 68], [-4, 69], // 96
+    [-8, 88], [-2, 85], [-6, 78], [-1, 75], [-7, 77], [2, 54], [5, 50], [-3, 68], // 104
+    [1, 50], [6, 42], [-4, 81], [1, 63], [-4, 70], [0, 67], [2, 57], [-2, 76], // 112
+    [11, 35], [4, 64], [1, 61], [11, 35], [18, 25], [12, 24], [13, 29], [13, 36], // 120
+    [-10, 93], [-7, 73], [-2, 73], [13, 46], [9, 49], [-7, 100], [9, 53], [2, 53], // 128
+    [5, 53], [-2, 61], [0, 56], [0, 56], [-13, 63], [-5, 60], [-1, 62], [4, 57], // 136
+    [-6, 69], [4, 57], [14, 39], [4, 51], [13, 68], [3, 64], [1, 61], [9, 63], // 144
+    [7, 50], [16, 39], [5, 44], [4, 52], [11, 48], [-5, 60], [-1, 59], [0, 59], // 152
+    [22, 33], [5, 44], [14, 43], [-1, 78], [0, 60], [9, 69], [11, 28], [2, 40], // 160
+    [3, 44], [0, 49], [0, 46], [2, 44], [2, 51], [0, 47], [4, 39], [2, 62], // 168
+    [6, 46], [0, 54], [3, 54], [2, 58], [4, 63], [6, 51], [6, 57], [7, 53], // 176
+    [6, 52], [6, 55], [11, 45], [14, 36], [8, 53], [-1, 82], [7, 55], [-3, 78], // 184
+    [15, 46], [22, 31], [-1, 84], [25, 7], [30, -7], [28, 3], [28, 4], [32, 0], // 192
+    [34, -1], [30, 6], [30, 6], [32, 9], [31, 19], [26, 27], [26, 30], [37, 20], // 200
+    [28, 34], [17, 70], [1, 67], [5, 59], [9, 67], [16, 30], [18, 32], [18, 35], // 208
+    [22, 29], [24, 31], [23, 38], [18, 43], [20, 41], [11, 63], [9, 59], [9, 64], // 216
+    [-1, 94], [-2, 89], [-9, 108], [-6, 76], [-2, 44], [0, 45], [0, 52], [-3, 64], // 224
+    [-2, 59], [-4, 70], [-4, 75], [-8, 82], [-17, 102], [-9, 77], [3, 24], [0, 42], // 232
+    [0, 48], [0, 55], [-6, 59], [-7, 71], [-12, 83], [-11, 87], [-30, 119], [1, 58], // 240
+    [-3, 29], [-1, 36], [1, 38], [2, 43], [-6, 55], [0, 58], [0, 64], [-3, 74], // 248
+    [-10, 90], [0, 70], [-4, 29], [5, 31], [7, 42], [1, 59], [-2, 58], [-3, 72], // 256
+    [-3, 81], [-11, 97], [0, 58], [8, 5], [10, 14], [14, 18], [13, 27], [2, 40], // 264
+    [0, 58], [-3, 70], [-6, 79], [-8, 85], [0, 0], [-13, 106], [-16, 106], [-10, 87], // 272
+    [-21, 114], [-18, 110], [-14, 98], [-22, 110], [-21, 106], [-18, 103], [-21, 107], [-23, 108], // 280
+    [-26, 112], [-10, 96], [-12, 95], [-5, 91], [-9, 93], [-22, 94], [-5, 86], [9, 67], // 288
+    [-4, 80], [-10, 85], [-1, 70], [7, 60], [9, 58], [5, 61], [12, 50], [15, 50], // 296
+    [18, 49], [17, 54], [10, 41], [7, 46], [-1, 51], [7, 49], [8, 52], [9, 41], // 304
+    [6, 47], [2, 55], [13, 41], [10, 44], [6, 50], [5, 53], [13, 49], [4, 63], // 312
+    [6, 64], [-2, 69], [-2, 59], [6, 70], [10, 44], [9, 31], [12, 43], [3, 53], // 320
+    [14, 34], [10, 38], [-3, 52], [13, 40], [17, 32], [7, 44], [7, 38], [13, 50], // 328
+    [10, 57], [26, 43], [14, 11], [11, 14], [9, 11], [18, 11], [21, 9], [23, -2], // 336
+    [32, -15], [32, -15], [34, -21], [39, -23], [42, -33], [41, -31], [46, -28], [38, -12], // 344
+    [21, 29], [45, -24], [53, -45], [48, -26], [65, -43], [43, -19], [39, -10], [30, 9], // 352
+    [18, 26], [20, 27], [0, 57], [-14, 82], [-5, 75], [-19, 97], [-35, 125], [27, 0], // 360
+    [28, 0], [31, -4], [27, 6], [34, 8], [30, 10], [24, 22], [33, 19], [22, 32], // 368
+    [26, 31], [21, 41], [26, 44], [23, 47], [16, 65], [14, 71], [8, 60], [6, 63], // 376
+    [17, 65], [21, 24], [23, 20], [26, 23], [27, 32], [28, 23], [28, 24], [23, 40], // 384
+    [24, 32], [28, 29], [23, 42], [19, 57], [22, 53], [22, 61], [11, 86], [12, 40], // 392
+    [11, 51], [14, 59], [-4, 79], [-7, 71], [-5, 69], [-9, 70], [-8, 66], [-10, 68], // 400
+    [-19, 73], [-12, 69], [-16, 70], [-15, 67], [-20, 62], [-19, 70], [-16, 66], [-22, 65], // 408
+    [-20, 63], [9, -2], [26, -9], [33, -9], [39, -7], [41, -2], [45, 3], [49, 9], // 416
+    [45, 27], [36, 59], [-6, 66], [-7, 35], [-7, 42], [-8, 45], [-5, 48], [-12, 56], // 424
+    [-6, 60], [-5, 62], [-8, 66], [-8, 76], [-5, 85], [-6, 81], [-10, 77], [-7, 81], // 432
+    [-17, 80], [-18, 73], [-4, 74], [-10, 83], [-9, 71], [-9, 67], [-1, 61], [-8, 66], // 440
+    [-14, 66], [0, 59], [2, 59], [21, -13], [33, -14], [39, -7], [46, -2], [51, 2], // 448
+    [60, 6], [61, 17], [55, 34], [42, 62], // 456
+];
 
 /// The status bits that end a frame with an error.
 const ERROR_IRQS: u32 = (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 9);
