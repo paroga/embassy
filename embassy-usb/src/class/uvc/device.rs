@@ -29,10 +29,10 @@ use super::{
     ERR_INVALID_REQUEST, ERR_INVALID_UNIT, ERR_NO_ERROR, ERR_OUT_OF_RANGE, GET_CUR, GET_DEF, GET_INFO, GET_LEN,
     GET_MAX, GET_MIN, GET_RES, HEADER_EOF, HEADER_EOH, HEADER_ERR, HEADER_FID, HEADER_PTS, HEADER_SCR, HEADER_STI,
     INPUT_TERMINAL_ID, ITT_CAMERA, MAX_BULK_PACKET_SIZE_FULL_SPEED, MAX_BULK_PACKET_SIZE_HIGH_SPEED, MAX_FORMATS,
-    MAX_FRAME_INTERVALS, MAX_PACKET_SIZE_FULL_SPEED, MAX_PACKET_SIZE_HIGH_SPEED, PAYLOAD_HEADER_LEN_MIN,
-    PAYLOAD_HEADER_LEN_PTS_SCR, PC_PROTOCOL_15, PROCESSING_UNIT_ID, PU_BACKLIGHT_COMPENSATION_CONTROL,
-    PU_BRIGHTNESS_CONTROL, PU_CONTRAST_CONTROL, PU_GAIN_CONTROL, PU_GAMMA_CONTROL, PU_HUE_AUTO_CONTROL, PU_HUE_CONTROL,
-    PU_POWER_LINE_FREQUENCY_CONTROL, PU_SATURATION_CONTROL, PU_SHARPNESS_CONTROL,
+    MAX_FRAME_INTERVALS, MAX_PACKET_SIZE_FULL_SPEED, MAX_PACKET_SIZE_HIGH_SPEED, MAX_PAYLOAD_SIZE,
+    PAYLOAD_HEADER_LEN_MIN, PAYLOAD_HEADER_LEN_PTS_SCR, PC_PROTOCOL_15, PROCESSING_UNIT_ID,
+    PU_BACKLIGHT_COMPENSATION_CONTROL, PU_BRIGHTNESS_CONTROL, PU_CONTRAST_CONTROL, PU_GAIN_CONTROL, PU_GAMMA_CONTROL,
+    PU_HUE_AUTO_CONTROL, PU_HUE_CONTROL, PU_POWER_LINE_FREQUENCY_CONTROL, PU_SATURATION_CONTROL, PU_SHARPNESS_CONTROL,
     PU_WHITE_BALANCE_TEMPERATURE_AUTO_CONTROL, PU_WHITE_BALANCE_TEMPERATURE_CONTROL, SC_VIDEO_INTERFACE_COLLECTION,
     SC_VIDEOCONTROL, SC_VIDEOSTREAMING, SET_CUR, STILL_CONTROL_LEN, STREAM_CONTROL_LEN, StreamControl, TT_STREAMING,
     USB_CLASS_VIDEO, VC_HEADER, VC_INPUT_TERMINAL, VC_OUTPUT_TERMINAL, VC_PROCESSING_UNIT,
@@ -48,15 +48,17 @@ use crate::driver::{Driver, Endpoint, EndpointError, EndpointIn, EndpointType};
 use crate::types::InterfaceNumber;
 use crate::{Builder, EndpointOptions, Handler, InterfaceHandler, UsbDeviceSpeed};
 
-/// The options of the isochronous VideoStreaming endpoint: one packet per frame of up to 1023 bytes
-/// while a high-speed device runs at full speed.
+/// The options of the isochronous VideoStreaming endpoint: `additional_transactions` more
+/// packets per microframe at high speed, and one packet per frame of up to 1023 bytes while a
+/// high-speed device runs at full speed.
 #[allow(unused_variables)]
-fn iso_options(max_packet_size: u16) -> EndpointOptions {
+fn iso_options(max_packet_size: u16, additional_transactions: u8) -> EndpointOptions {
     #[allow(unused_mut)]
     let mut options = EndpointOptions::new();
     #[cfg(feature = "high-speed")]
     {
         options.full_speed_max_packet_size = Some(max_packet_size.min(MAX_PACKET_SIZE_FULL_SPEED));
+        options.additional_transactions = additional_transactions;
     }
     options
 }
@@ -555,8 +557,13 @@ pub struct Config<'d> {
     /// The formats the camera streams, at least one and at most 16. The host numbers them from
     /// one, in this order. The first is the default.
     pub formats: &'d [Format<'d>],
-    /// Packet size of the VideoStreaming endpoint in bytes, including the payload header.
+    /// Packet size of the VideoStreaming endpoint in bytes. A payload, with its header, is one
+    /// packet, or with `additional_transactions` up to three.
     pub max_packet_size: u16,
+    /// High-bandwidth isochronous: the endpoint moves `additional_transactions + 1` packets per
+    /// microframe at high speed, 0 to 2 (0 by default), and the camera a payload of up to as
+    /// many packets. Needs a driver that supports it.
+    pub additional_transactions: u8,
     /// VideoStreaming transport (`Isochronous` by default).
     pub transport: StreamTransport,
     /// Optional Processing Unit (`VC_PROCESSING_UNIT`) controls.
@@ -586,12 +593,21 @@ impl<'d> Config<'d> {
         Self {
             formats,
             max_packet_size: speed_max_packet_size(transport, speed),
+            additional_transactions: 0,
             transport,
             processing_controls: ProcessingControls::none(),
             camera_controls: CameraControls::none(),
             still: None,
             clock: None,
         }
+    }
+
+    /// Sends up to `packets` packets per microframe, 1 to 3, over a high-bandwidth isochronous
+    /// endpoint at high speed: up to 24 MB/s with three packets of 1024 bytes. See
+    /// [`Self::additional_transactions`].
+    pub const fn with_packets_per_microframe(mut self, packets: u8) -> Self {
+        self.additional_transactions = packets.saturating_sub(1);
+        self
     }
 
     /// Configures Processing Unit (`VC_PROCESSING_UNIT`) controls.
@@ -671,7 +687,8 @@ impl StillControl {
 #[derive(Clone, Copy)]
 struct Catalog<'d> {
     formats: &'d [Format<'d>],
-    max_packet_size: u16,
+    /// The largest payload of a (micro)frame, or of a bulk transfer.
+    max_payload_size: u32,
     transport: StreamTransport,
     processing_controls: ProcessingControls,
     camera_controls: CameraControls,
@@ -688,7 +705,7 @@ impl<'d> Catalog<'d> {
             frame_index,
             frame_interval,
             max_video_frame_size: frame.frame_size(format.pixel_format),
-            max_payload_transfer_size: self.max_packet_size as u32,
+            max_payload_transfer_size: self.max_payload_size,
             clock_frequency: self.clock_frequency,
             // Every payload has the frame ID and end-of-frame bits.
             framing_info: 0b11,
@@ -751,7 +768,7 @@ impl<'d> Catalog<'d> {
             frame_index,
             compression_index,
             max_video_frame_size: still.frame_size(frame_index, self.formats[format_index as usize - 1].pixel_format),
-            max_payload_transfer_size: self.max_packet_size as u32,
+            max_payload_transfer_size: self.max_payload_size,
         }
     }
 
@@ -1435,7 +1452,7 @@ impl<'d> InterfaceHandler for Control<'d> {
 pub struct Camera<'d, D: Driver<'d>> {
     endpoint: D::EndpointIn,
     shared: &'d Shared<'d>,
-    max_packet_size: usize,
+    max_payload_size: usize,
     transport: StreamTransport,
     /// The frame ID bit of the frame being sent.
     frame_id: bool,
@@ -1450,11 +1467,13 @@ impl<'d, D: Driver<'d>> Camera<'d, D> {
     /// If `config` has no format or more than 16, a format without a frame or with more than
     /// 255, a frame of zero size or without a frame interval or with more than 57, a zero frame
     /// interval, invalid still image configuration, a packet size below 13 or above the speed's
-    /// limit, or the `control_buf` of the builder is smaller than 48 bytes.
+    /// limit, additional transactions for bulk, at full speed, above 2 or which the driver doesn't
+    /// support, or the `control_buf` of the builder is smaller than 48 bytes.
     pub fn new(builder: &mut Builder<'d, D>, state: &'d mut State<'d>, config: Config<'d>) -> Self {
         let Config {
             formats,
             max_packet_size,
+            additional_transactions,
             transport,
             processing_controls,
             camera_controls,
@@ -1491,6 +1510,14 @@ impl<'d, D: Driver<'d>> Camera<'d, D> {
             speed_limit
         );
         assert!(
+            additional_transactions == 0
+                || (additional_transactions <= 2
+                    && transport == StreamTransport::Isochronous
+                    && speed_limit == MAX_PACKET_SIZE_HIGH_SPEED),
+            "additional transactions, at most 2, only for isochronous endpoints at high speed"
+        );
+        let max_payload_size = usize::from(max_packet_size) * (usize::from(additional_transactions) + 1);
+        assert!(
             builder.control_buf_len() >= STREAM_CONTROL_LEN,
             "the control buffer must hold a {} byte stream control",
             STREAM_CONTROL_LEN
@@ -1498,7 +1525,7 @@ impl<'d, D: Driver<'d>> Camera<'d, D> {
 
         let catalog = Catalog {
             formats,
-            max_packet_size,
+            max_payload_size: max_payload_size as u32,
             transport,
             processing_controls,
             camera_controls,
@@ -1542,10 +1569,14 @@ impl<'d, D: Driver<'d>> Camera<'d, D> {
                 None,
                 max_packet_size,
                 EndpointInterval::NONE,
-                iso_options(max_packet_size),
+                iso_options(max_packet_size, additional_transactions),
             ),
             StreamTransport::Bulk => alt0.endpoint_bulk_in(None, EndpointOptions::new()),
         };
+        assert!(
+            endpoint.info().additional_transactions == additional_transactions,
+            "the driver doesn't support additional transactions on isochronous endpoints"
+        );
         let endpoint_address = endpoint.info().addr.into();
         alt0.descriptors_then_patch(
             |alt| {
@@ -1618,7 +1649,7 @@ impl<'d, D: Driver<'d>> Camera<'d, D> {
         Self {
             endpoint,
             shared,
-            max_packet_size: max_packet_size as usize,
+            max_payload_size,
             transport,
             frame_id: false,
             clock,
@@ -1737,7 +1768,7 @@ impl<'d, D: Driver<'d>> Camera<'d, D> {
 
     fn start_payload(&mut self, still: bool, timestamp: Option<PayloadTimestamp>) -> FrameWriter<'_, 'd, D> {
         self.frame_id = !self.frame_id;
-        let mut packet = [0u8; MAX_PACKET_SIZE_HIGH_SPEED as usize];
+        let mut packet = [0u8; MAX_PAYLOAD_SIZE];
         let mut flags = HEADER_EOH | if self.frame_id { HEADER_FID } else { 0 };
         if still {
             flags |= HEADER_STI;
@@ -1768,12 +1799,15 @@ impl<'d, D: Driver<'d>> Camera<'d, D> {
         packet[0] = header_len as u8;
         packet[1] = flags;
 
-        // A high-speed device's isochronous packets are smaller while it runs at full speed.
+        // What the endpoint takes in a (micro)frame: a high-speed device's isochronous packets are
+        // smaller while it runs at full speed.
         let max_packet_size = match self.transport {
-            StreamTransport::Isochronous => self
-                .max_packet_size
-                .min(usize::from(self.endpoint.info().max_packet_size)),
-            StreamTransport::Bulk => self.max_packet_size,
+            StreamTransport::Isochronous => {
+                let info = self.endpoint.info();
+                let payload = usize::from(info.max_packet_size) * (usize::from(info.additional_transactions) + 1);
+                self.max_payload_size.min(payload)
+            }
+            StreamTransport::Bulk => self.max_payload_size,
         };
 
         FrameWriter {
@@ -1802,7 +1836,7 @@ fn write_scr(scr: &mut [u8], stc: u32, sof: u16) {
 /// Streaming writer for a single UVC video or still image frame.
 pub struct FrameWriter<'a, 'd, D: Driver<'d>> {
     endpoint: &'a mut D::EndpointIn,
-    packet: [u8; MAX_PACKET_SIZE_HIGH_SPEED as usize],
+    packet: [u8; MAX_PAYLOAD_SIZE],
     header_len: usize,
     filled: usize,
     max_packet_size: usize,
@@ -2024,7 +2058,7 @@ mod tests {
     ];
     const CATALOG: Catalog = Catalog {
         formats: &FORMATS,
-        max_packet_size: 1023,
+        max_payload_size: 1023,
         transport: StreamTransport::Isochronous,
         processing_controls: ProcessingControls::none(),
         camera_controls: CameraControls::none(),
@@ -2266,6 +2300,39 @@ mod tests {
         assert_eq!(log[4].0, &[2, 0xC2, 0xAA, 0xBB]);
     }
 
+    #[cfg(feature = "high-speed")]
+    #[test]
+    fn high_bandwidth_payloads() {
+        let driver = TestDriver::new(crate::driver::Speed::High).reserve(0x81).reserve(0x82);
+        let mock = driver.io();
+        let mut config_buf = [0u8; 512];
+        let mut control_buf = [0u8; 64];
+        let mut state = State::new();
+        let mut builder = Builder::new(
+            driver,
+            crate::Config::new(0x1234, 0x5678),
+            &mut config_buf,
+            &mut [],
+            &mut [],
+            &mut control_buf,
+        );
+        let config = Config::new(&FORMATS, UsbDeviceSpeed::High).with_packets_per_microframe(3);
+        let mut camera = Camera::new(&mut builder, &mut state, config);
+        assert_eq!(camera.shared.catalog.default_control().max_payload_transfer_size, 3072);
+        assert_eq!(camera.endpoint.info().additional_transactions, 2);
+        mock.set_enabled(0x83, true);
+
+        // A payload per microframe, of up to three packets, each with its header.
+        let frame = [7u8; 5000];
+        embassy_futures::block_on(camera.write_frame(&frame)).unwrap();
+        let log = mock.writes(0x83);
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0].0.len(), 3072);
+        assert_eq!(&log[0].0[..2], &[2, 0x81]);
+        assert_eq!(log[1].0.len(), 2 + 5000 - 3070);
+        assert_eq!(&log[1].0[..2], &[2, 0x83]);
+    }
+
     #[test]
     fn clock_stamps_every_packet() {
         use core::sync::atomic::{AtomicU32, Ordering};
@@ -2332,7 +2399,7 @@ mod tests {
         const STILL_COMP: [u8; 2] = [1, 4];
         let catalog = Catalog {
             formats: &FORMATS,
-            max_packet_size: 1023,
+            max_payload_size: 1023,
             transport: StreamTransport::Isochronous,
             processing_controls: ProcessingControls {
                 brightness: Some(ControlRange::new(-64, 64, 1, 10)),

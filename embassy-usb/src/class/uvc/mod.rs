@@ -176,6 +176,11 @@ const MAX_FRAME_INTERVALS: usize = (255 - 26) / 4;
 /// Largest packet an isochronous endpoint takes without extra transactions per microframe.
 const MAX_PACKET_SIZE_FULL_SPEED: u16 = 1023;
 const MAX_PACKET_SIZE_HIGH_SPEED: u16 = 1024;
+/// Largest isochronous payload of a (micro)frame: three transactions of 1024 bytes at high speed.
+#[cfg(feature = "high-speed")]
+const MAX_PAYLOAD_SIZE: usize = 3 * MAX_PACKET_SIZE_HIGH_SPEED as usize;
+#[cfg(not(feature = "high-speed"))]
+const MAX_PAYLOAD_SIZE: usize = MAX_PACKET_SIZE_HIGH_SPEED as usize;
 /// Largest packet a bulk endpoint takes.
 const MAX_BULK_PACKET_SIZE_FULL_SPEED: u16 = 64;
 const MAX_BULK_PACKET_SIZE_HIGH_SPEED: u16 = 512;

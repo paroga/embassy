@@ -18,7 +18,7 @@ use core::cmp::min;
 use core::future::{Future, poll_fn};
 use core::marker::PhantomData;
 use core::pin::pin;
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering};
 use core::task::{Context, Poll};
 
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
@@ -265,9 +265,11 @@ where
                     // the core would fetch the packet a second time, from past its end.
                     if !dma {
                         let len = ep.iso_in_len.load(Ordering::Relaxed);
+                        let mps = ep.max_packet_size(Direction::In).max(1);
+                        let packets = len.div_ceil(mps).max(1);
                         r.dieptsiz(ep_num).write(|w| {
-                            w.set_mcnt(1);
-                            w.set_pktcnt(1);
+                            w.set_mcnt(packets as u8);
+                            w.set_pktcnt(packets);
                             w.set_xfrsiz(u32::from(len));
                         });
                     }
@@ -580,6 +582,9 @@ struct EpState {
     /// The max packet size of the IN and OUT endpoints at the speed of the last bus reset.
     in_max_packet_size: AtomicU16,
     out_max_packet_size: AtomicU16,
+    /// The packets per (micro)frame of an isochronous IN endpoint at the speed of the last bus
+    /// reset: more than one for a high-bandwidth endpoint at high speed.
+    in_transactions: AtomicU8,
     /// Set by [`on_interrupt`] when it discards an isochronous IN packet that the host did not
     /// collect in its frame.
     iso_in_missed: AtomicBool,
@@ -660,11 +665,27 @@ struct EndpointData {
     max_packet_size: u16,
     /// The max packet size while the bus runs at full speed.
     full_speed_max_packet_size: u16,
+    /// High-bandwidth isochronous IN: more packets per microframe at high speed.
+    additional_transactions: u8,
     fifo_size_words: u16,
     tx_fifo: u8,
 }
 
 impl EndpointData {
+    /// The largest data of a (micro)frame or transfer at either speed: the size of its buffers.
+    fn buffer_size(&self) -> u16 {
+        (self.max_packet_size * (u16::from(self.additional_transactions) + 1)).max(self.full_speed_max_packet_size)
+    }
+
+    /// The packets per (micro)frame of a periodic endpoint at full speed (`true`) or high speed.
+    fn transactions_at(&self, full_speed: bool) -> u8 {
+        if full_speed {
+            1
+        } else {
+            self.additional_transactions + 1
+        }
+    }
+
     /// The max packet size at full speed (`true`) or high speed.
     fn max_packet_size_at(&self, full_speed: bool) -> u16 {
         if full_speed {
@@ -881,6 +902,7 @@ where
                     out_enabled: AtomicBool::new(false),
                     in_max_packet_size: AtomicU16::new(0),
                     out_max_packet_size: AtomicU16::new(0),
+                    in_transactions: AtomicU8::new(1),
                     iso_in_missed: AtomicBool::new(false),
                     iso_in_deadline: AtomicU16::new(0),
                     iso_in_rearms: AtomicU16::new(0),
@@ -1051,7 +1073,7 @@ where
                     .filter_map(move |dir| st.ep_alloc_get(dir, index).map(|ep| (index, dir, *ep)))
             })
         };
-        let buffer_size = |ep: &EndpointData| ep.max_packet_size.max(ep.full_speed_max_packet_size);
+        let buffer_size = |ep: &EndpointData| ep.buffer_size();
         let is_bulk = |index: usize, ep: &EndpointData| index != 0 && ep.ep_type == EndpointType::Bulk;
 
         let used: usize = eps()
@@ -1115,6 +1137,7 @@ where
         ep_addr: Option<EndpointAddress>,
         max_packet_size: u16,
         full_speed_max_packet_size: u16,
+        additional_transactions: u8,
         interval: EndpointInterval,
     ) -> Result<Endpoint<'d, D, M>, EndpointAllocError> {
         trace!(
@@ -1126,8 +1149,20 @@ where
             D::dir()
         );
 
-        // The packet memory holds the largest packet at either speed.
-        let buffer_size = max_packet_size.max(full_speed_max_packet_size);
+        // High-bandwidth: isochronous IN endpoints at high speed, up to three packets per
+        // microframe, the core sending them in one transfer.
+        if additional_transactions > 0
+            && (additional_transactions > 2
+                || ep_type != EndpointType::Isochronous
+                || D::dir() != Direction::In
+                || !self.instance.phy_type.high_speed())
+        {
+            error!("Additional transactions only for isochronous IN endpoints at high speed, at most 2");
+            return Err(EndpointAllocError);
+        }
+
+        // The packet memory holds the largest data of a (micro)frame at either speed.
+        let buffer_size = (max_packet_size * (u16::from(additional_transactions) + 1)).max(full_speed_max_packet_size);
 
         if D::dir() == Direction::Out && self.dma_buffer.is_none() {
             if self.ep_out_buffer_offset + buffer_size as usize > self.ep_out_buffer.len() {
@@ -1218,6 +1253,7 @@ where
                     ep_type,
                     max_packet_size,
                     full_speed_max_packet_size,
+                    additional_transactions,
                     fifo_size_words,
                     tx_fifo,
                 },
@@ -1228,6 +1264,11 @@ where
 
         let ep_state = &self.instance.state.ep_states[index];
         ep_state.set_max_packet_size(dir, max_packet_size);
+        if dir == Direction::In {
+            ep_state
+                .in_transactions
+                .store(additional_transactions + 1, Ordering::Relaxed);
+        }
         if D::dir() == Direction::Out && self.dma_buffer.is_none() {
             // Buffer capacity check was done above, now allocation cannot fail
             unsafe {
@@ -1243,6 +1284,7 @@ where
             interval,
         );
         info.full_speed_max_packet_size = full_speed_max_packet_size;
+        info.additional_transactions = additional_transactions;
 
         Ok(Endpoint {
             _phantom: PhantomData,
@@ -1277,6 +1319,7 @@ where
             config.addr,
             config.max_packet_size,
             config.full_speed_max_packet_size,
+            config.additional_transactions,
             config.interval,
         )
     }
@@ -1287,6 +1330,7 @@ where
             config.addr,
             config.max_packet_size,
             config.full_speed_max_packet_size,
+            config.additional_transactions,
             config.interval,
         )
     }
@@ -1298,6 +1342,7 @@ where
                 None,
                 control_max_packet_size,
                 control_max_packet_size,
+                0,
                 EndpointInterval::NONE,
             )
             .unwrap();
@@ -1307,6 +1352,7 @@ where
                 None,
                 control_max_packet_size,
                 control_max_packet_size,
+                0,
                 EndpointInterval::NONE,
             )
             .unwrap();
@@ -2045,6 +2091,9 @@ where
             if let Some(ep) = st.ep_alloc_get(Direction::In, index) {
                 let max_packet_size = ep.max_packet_size_at(full_speed);
                 ep_state.set_max_packet_size(Direction::In, max_packet_size);
+                ep_state
+                    .in_transactions
+                    .store(ep.transactions_at(full_speed), Ordering::Relaxed);
                 st.mutex
                     .lock(|| regs.diepctl(index).modify(|w| w.set_mpsiz(max_packet_size)));
             }
@@ -2474,6 +2523,7 @@ where
     fn info(&self) -> EndpointInfo {
         let mut info = self.info;
         info.max_packet_size = self.max_packet_size();
+        info.additional_transactions = self.state.in_transactions.load(Ordering::Relaxed) - 1;
         info
     }
 
@@ -2990,8 +3040,14 @@ where
     fn start_in_transfer(&self, len: usize) {
         let index = self.info.addr.index();
         let packets = len.div_ceil(usize::from(self.max_packet_size())).max(1);
+        // An isochronous IN endpoint sends all of its packets in the (micro)frame.
+        let per_frame = if self.info.ep_type == EndpointType::Isochronous {
+            packets as u8
+        } else {
+            1
+        };
         self.regs.dieptsiz(index).write(|w| {
-            w.set_mcnt(1);
+            w.set_mcnt(per_frame);
             w.set_pktcnt(packets as u16);
             w.set_xfrsiz(len as _);
         });
@@ -3182,8 +3238,10 @@ where
 
     async fn write_transfer(&mut self, buf: &[u8], needs_zlp: bool) -> Result<(), EndpointError> {
         if self.info.ep_type == EndpointType::Isochronous {
-            // One packet per service interval, which `buf` must fit in. `needs_zlp` doesn't apply.
-            if buf.len() > usize::from(self.max_packet_size()) {
+            // One packet per service interval, or up to three at high speed for a high-bandwidth
+            // endpoint, which `buf` must fit in. `needs_zlp` doesn't apply.
+            let transactions = usize::from(self.state.in_transactions.load(Ordering::Relaxed));
+            if buf.len() > usize::from(self.max_packet_size()) * transactions {
                 return Err(EndpointError::BufferOverflow);
             }
             return Ok(self.write_iso_packet(buf).await?);
@@ -3693,6 +3751,7 @@ mod tests {
                     None,
                     max_packet_size,
                     max_packet_size,
+                    0,
                     EndpointInterval::NONE,
                 )
                 .unwrap();
@@ -3702,6 +3761,7 @@ mod tests {
                     None,
                     max_packet_size,
                     max_packet_size,
+                    0,
                     EndpointInterval::NONE,
                 )
                 .unwrap();
@@ -3736,10 +3796,10 @@ mod tests {
                 driver.alloc_endpoint_in(&config).unwrap();
             }
             driver
-                .alloc_endpoint::<Out>(EndpointType::Control, None, 64, 64, EndpointInterval::NONE)
+                .alloc_endpoint::<Out>(EndpointType::Control, None, 64, 64, 0, EndpointInterval::NONE)
                 .unwrap();
             driver
-                .alloc_endpoint::<In>(EndpointType::Control, None, 64, 64, EndpointInterval::NONE)
+                .alloc_endpoint::<In>(EndpointType::Control, None, 64, 64, 0, EndpointInterval::NONE)
                 .unwrap();
             state.rx_fifo_packet_words(phy_type.high_speed(), None)
         };
