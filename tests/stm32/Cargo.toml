@@ -46,7 +46,7 @@ stm32h5f5j-dk = ["embassy-stm32/stm32h5f5lj", "stop", "spi-v345", "jiff", "eth",
 # Not on the test rack, nor in the list below: only for the tests of the features here, by hand, with
 # `cargo run --release --target thumbv8m.main-none-eabihf --features stm32n657x0 --bin jpeg` and the runner
 # `probe-rs run --chip STM32N657`.
-stm32n657x0 = ["embassy-stm32/stm32n657x0", "embassy-stm32/dcache", "not-stop", "jpeg"]
+stm32n657x0 = ["embassy-stm32/stm32n657x0", "embassy-stm32/dcache", "not-stop", "jpeg", "dcmipp"]
 
 i2s_f4 = []
 spi-v1 = []
@@ -123,6 +123,7 @@ eeprom = []
 edata = []
 ltdc = []
 jpeg = []
+dcmipp = ["dep:libm"]
 afio = []
 rtc-v1 = []
 # The board's USB device port is plugged into a host running `usb-server`.
@@ -248,6 +249,11 @@ required-features = [ "dac",]
 name = "dac_l1"
 path = "src/bin/dac_l1.rs"
 required-features = [ "stm32l152re",]
+
+[[bin]]
+name = "dcmipp"
+path = "src/bin/dcmipp.rs"
+required-features = [ "dcmipp",]
 
 [[bin]]
 name = "edata"

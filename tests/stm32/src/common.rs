@@ -483,6 +483,9 @@ define_peris!(
     @irq JPEG_LUMA = {
         HPDMA1_CHANNEL14 => embassy_stm32::dma::InterruptHandler<embassy_stm32::peripherals::HPDMA1_CH14>;
     },
+    @irq DCMIPP = {
+        DCMIPP => embassy_stm32::dcmipp::InterruptHandler<embassy_stm32::peripherals::DCMIPP>;
+    },
 );
 // The ARDUINO connector: UART on D0/D1, SPI on D11/D12/D13, ADC on A0.
 #[cfg(feature = "stm32h5f5j-dk")]
