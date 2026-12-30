@@ -5,8 +5,10 @@
 //! [`Venc`] owns the peripheral, in a mode: [`H264Mode`] or [`JpegMode`]. [`Venc::new_h264_intra`]
 //! and [`Venc::new_jpeg`] create it in one.
 //!
-//! In H.264 mode, [`H264Mode`], it makes a constrained baseline stream, whose SPS and PPS the
-//! driver writes itself, see [`Venc::headers`].
+//! In H.264 mode, [`H264Mode`], the encoder reads the input picture and writes the slice NAL unit,
+//! start code included. It produces a constrained baseline stream of IDR frames, one slice per
+//! frame, at a fixed QP. It writes the SPS and PPS itself, in front of every frame, so a decoder
+//! can start at any of them.
 //!
 //! In JPEG mode, [`JpegMode`], it encodes baseline JPEG pictures, 4:2:0, with the standard Huffman
 //! tables. It writes the JFIF header, and the encoder the scan and the EOI marker after it.
@@ -167,6 +169,9 @@ pub struct H264Mode<'b> {
     level: u8,
     mb_w: u32,
     mb_h: u32,
+    /// The macroblock info of the last frame.
+    mb_info: u32,
+    idr_pic_id: u8,
     _buffers: PhantomData<&'b mut [u8]>,
 }
 
@@ -187,7 +192,7 @@ pub trait Mode: SealedMode {}
 
 impl SealedMode for H264Mode<'_> {
     fn init(&self, regs: Regs) {
-        common_registers(regs);
+        init_registers(regs);
     }
 }
 impl Mode for H264Mode<'_> {}
@@ -259,7 +264,8 @@ impl<'b> H264Mode<'b> {
         }
         let level = level(mb_w, mb_h, cfg.fps_num.div_ceil(cfg.fps_den)).ok_or(Error::InvalidConfig)?;
         let need = Self::intra_buffer_len(cfg.width, cfg.height);
-        if buffers.len() < need || buffers.as_ptr() as usize % CACHE_LINE != 0 {
+        let base = buffers.as_ptr() as u32;
+        if buffers.len() < need || base as usize % CACHE_LINE != 0 {
             return Err(Error::InvalidBuffer);
         }
         // The encoder reads the macroblock info of the last frame, before it wrote any: start
@@ -273,6 +279,8 @@ impl<'b> H264Mode<'b> {
             level,
             mb_w,
             mb_h,
+            mb_info: base,
+            idr_pic_id: 0,
             _buffers: PhantomData,
         })
     }
@@ -282,6 +290,110 @@ impl<'b> H264Mode<'b> {
         self.write_sps(&mut w)?;
         self.write_pps(&mut w)?;
         Ok(w.at)
+    }
+
+    /// Set up a frame, with its output into `dst`. Returns the length of the header the CPU
+    /// wrote, the SPS and PPS, which the encoder carries on from the 8-byte word holding its end.
+    fn begin<T: Instance>(&mut self, dst: &mut [u8]) -> Result<usize, Error> {
+        if dst.as_ptr() as usize % CACHE_LINE != 0 {
+            return Err(Error::InvalidOutput);
+        }
+        let header = self.headers(dst).map_err(|_| Error::InvalidOutput)?;
+
+        let regs = T::regs();
+        self.frame_registers(regs);
+        stream_registers(regs, dst, header)?;
+        // The reference and reconstructed frames are not read nor written, but point at memory
+        // the encoder may read.
+        regs.base_ref_lum().write_value(self.mb_info);
+        regs.base_ref_chr().write_value(self.mb_info);
+        regs.h264_base_ref_lum2().write_value(self.mb_info);
+        regs.h264_base_ref_chr2().write_value(self.mb_info);
+        regs.base_rec_lum().write_value(self.mb_info);
+        regs.base_rec_chr().write_value(self.mb_info);
+        // CABAC contexts and the segment map are unused, but the encoder may fetch them: point
+        // them at memory it can read. The segment map's base is SWREG71, JPEG's 8th luma
+        // quantization register.
+        regs.base_cabac_ctx().write_value(self.mb_info);
+        regs.jpeg_quant_luma(7).write_value(self.mb_info);
+        // The encoder writes the info of every macroblock there, MV_WRITE or not, and reads
+        // that of the last frame back: the stream depends on it.
+        regs.base_mv_write().write_value(self.mb_info);
+        Ok(header)
+    }
+
+    /// Finish a frame that ended with `result`: its length in `dst`.
+    fn end<T: Instance>(&mut self, result: Result<(), Error>, dst: &[u8], aligned: usize) -> Result<usize, Error> {
+        result?;
+        self.idr_pic_id = (self.idr_pic_id + 1) % 16;
+        Ok(stream_len(T::regs(), dst, aligned))
+    }
+
+    fn swreg14(&self) -> pac::venc::regs::Swreg14 {
+        let mut w = pac::venc::regs::Swreg14(0);
+        w.set_int_timeout(true);
+        w.set_mv_write(true);
+        w.set_width(self.mb_w as u16);
+        w.set_height(self.mb_h as u16);
+        w.set_rec_write_buffer(true);
+        // No reconstructed frame: none is a reference.
+        w.set_rec_write_disable(true);
+        // IDR.
+        w.set_picture_type(1);
+        // H.264.
+        w.set_encoding_mode(3);
+        w
+    }
+
+    /// The registers that depend on the frame, or that the encoder also uses for its results.
+    fn frame_registers(&self, regs: Regs) {
+        let qp = self.cfg.qp;
+        let p = Penalties::new(qp);
+        regs.swreg16().write(|w| {
+            w.set_pic_init_qp(self.cfg.qp);
+            w.set_slice_alpha((SLICE_ALPHA_DIV2 as u8) & 0xF);
+            w.set_slice_beta((SLICE_BETA_DIV2 as u8) & 0xF);
+            w.set_chroma_qp((CHROMA_QP_OFFSET as u8) & 0x1F);
+            w.set_idr_pic_id(self.idr_pic_id);
+        });
+        regs.swreg17().write(|w| w.set_ip_prev_mode_favor(p.prev_mode_favor));
+        regs.swreg18().write(|w| {
+            w.set_ip_intra16_favor(p.intra16_favor);
+            w.set_inter4_restrict(self.level >= 31);
+        });
+        regs.swreg25().write(|w| w.set_mad_threshold(16));
+        regs.swreg237().write(|w| w.set_mad_threshold2(8));
+        regs.swreg238().write(|w| w.set_mad_threshold3(4));
+        regs.swreg27().write(|w| {
+            w.set_qp(qp);
+            w.set_min_qp(qp);
+            w.set_max_qp(qp);
+        });
+        // Intra area and regions of interest outside the picture: disabled.
+        regs.swreg56().write_value(pac::venc::regs::Swreg56(0xFFFF_FFFF));
+        for i in 0..2 {
+            regs.roi(i).write_value(pac::venc::regs::Roi(0xFFFF_FFFF));
+        }
+        regs.swreg62().write(|w| {
+            w.set_zero_mv_favor(10);
+            w.set_mvc_view_id(1);
+        });
+        // The same penalties for the three MB segments, which are unused.
+        for seg in 0..3 {
+            let seg = regs.seg(seg);
+            seg.intra_penalty4()
+                .write(|w| w.set_i4_prev_mode_favor(p.prev_mode_favor));
+            seg.cost().write(|w| w.set_i16_favor(p.intra16_favor));
+        }
+        regs.swreg297().write(|w| {
+            w.set_mbrc_qp_delta_range(10);
+            w.set_mb_rc_slice_qp_offset((slice_qp_offset(qp) as u8) & 0x3F);
+        });
+        regs.swreg410().write(|w| w.set_mb_complexity_offset(17));
+        // Results of the previous frame, cleared.
+        regs.swreg38().write(|_| {});
+        regs.squared_error().write_value(0);
+        regs.mb_complexity_average().write_value(0);
     }
 
     fn write_sps(&self, w: &mut Writer) -> Result<(), Error> {
@@ -371,9 +483,21 @@ impl<'d, 'b, T: Instance> Venc<'d, T, H264Mode<'b>> {
         self.mode.level
     }
 
-    /// Write the SPS and PPS, with their start codes, into `dst`.
+    /// Write the SPS and PPS, with their start codes, into `dst`. [`encode`](Self::encode)
+    /// writes them before every frame anyway.
     pub fn headers(&self, dst: &mut [u8]) -> Result<usize, Error> {
         self.mode.headers(dst)
+    }
+
+    /// Encode `picture` into `dst`, which must start at a multiple of 32 bytes. Returns the
+    /// bytes written: an Annex B byte stream.
+    pub async fn encode(&mut self, picture: Picture<'_>, dst: &mut [u8]) -> Result<usize, Error> {
+        let input = input_regs(self.mode.cfg.width, self.mode.cfg.height, picture)?;
+        let header = self.mode.begin::<T>(dst)?;
+        let aligned = header & !7;
+        input.write(T::regs());
+        let result = run::<T>(self.mode.swreg14()).await;
+        self.mode.end::<T>(result, dst, aligned)
     }
 }
 
@@ -685,6 +809,9 @@ impl<T: Instance> Drop for StopOnDrop<T> {
 
 /// `chroma_qp_index_offset` of the PPS.
 const CHROMA_QP_OFFSET: i32 = 2;
+/// Deblocking filter offsets of the slice headers, halved.
+const SLICE_ALPHA_DIV2: i8 = -2;
+const SLICE_BETA_DIV2: i8 = 3;
 
 /// The smallest level that allows frames of `mb_w` x `mb_h` macroblocks at `fps`.
 fn level(mb_w: u32, mb_h: u32, fps: u32) -> Option<u8> {
@@ -747,6 +874,66 @@ fn common_registers(regs: Regs) {
     });
     regs.swreg55().write(|w| w.set_rgb_coeff_f(46740));
 }
+
+/// The H.264 registers that stay the same for every frame.
+fn init_registers(regs: Regs) {
+    common_registers(regs);
+    regs.swreg422().write(|w| {
+        w.set_axi_read_id_in_c0(1);
+        w.set_axi_read_id_in_c1(2);
+        w.set_axi_read_id_in_c2(3);
+        w.set_axi_read_id_enable(true);
+    });
+    regs.swreg294().write(|w| w.set_boost_qp(52));
+    regs.swreg295().write(|w| {
+        w.set_var_limit(8);
+        w.set_var_inter_favor(1);
+        w.set_var_multiplier(24);
+        w.set_var_add(1);
+        w.set_pskip_mode(true);
+    });
+    regs.swreg411().write(|w| w.set_mb_qp_delta_gain(0x199));
+}
+
+/// Offset that moves `qp` into 15..=36 for the encoder's MB rate control tables.
+fn slice_qp_offset(qp: u8) -> i8 {
+    let qp = qp as i8;
+    if qp > 36 {
+        36 - qp
+    } else if qp < 15 {
+        15 - qp
+    } else {
+        0
+    }
+}
+
+/// The mode decision costs for a QP.
+struct Penalties {
+    intra16_favor: u16,
+    prev_mode_favor: u8,
+}
+
+impl Penalties {
+    fn new(qp: u8) -> Self {
+        let q = qp as usize;
+        Self {
+            intra16_favor: INTRA16_FAVOR[q],
+            prev_mode_favor: PREV_MODE_FAVOR[q],
+        }
+    }
+}
+
+/// Per QP 0..=51: bias for 16x16 intra prediction.
+const INTRA16_FAVOR: [u16; 52] = [
+    24, 24, 24, 26, 27, 30, 32, 35, 39, 43, 48, 53, 58, 64, 71, 78, 85, 93, 102, 111, 121, 131, 142, 154, 167, 180,
+    195, 211, 229, 248, 271, 296, 326, 361, 404, 457, 523, 607, 714, 852, 1034, 1272, 1588, 2008, 2568, 3318, 4323,
+    5672, 7486, 9928, 13216, 17648,
+];
+/// Per QP: bias for the most probable 4x4 intra mode.
+const PREV_MODE_FAVOR: [u8; 52] = [
+    7, 7, 8, 8, 9, 9, 10, 10, 11, 12, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 27, 29, 30, 32, 34, 36, 38,
+    41, 43, 46, 49, 51, 55, 58, 61, 65, 69, 73, 78, 82, 87, 93, 98, 104, 110, 117, 124, 132, 140,
+];
 
 /// RBSP bits, MSB first.
 struct Bits {
