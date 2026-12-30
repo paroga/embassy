@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased - ReleaseDate
 
 D-cache:
-- feat: stm32: new `dcache` feature. On chips whose core has a D-cache (F7, H7, H7RS, N6), while it is on, the drivers clean and invalidate the cache lines of the buffers their DMA reads and writes: the generic DMA transfers (also those of JPEG) and ring buffers, SDMMC, DMA2D, DCMIPP, LTDC, CRYP, UCPD, triggered SPI, the NPU and Ethernet (the packet buffers, and the descriptors, padded to 32 bytes; `DMACCR.DSL` skips the padding on ETH v2). A buffer a DMA writes should start and end at a 32-byte cache line. Without the feature, such buffers have to be in memory that isn't cached.
+- feat: stm32: new `dcache` feature. On chips whose core has a D-cache (F7, H7, H7RS, N6), while it is on, the drivers clean and invalidate the cache lines of the buffers their DMA reads and writes: the generic DMA transfers (also those of JPEG) and ring buffers, SDMMC, DMA2D, DCMIPP, LTDC, CRYP, UCPD, triggered SPI, the NPU and Ethernet (the packet buffers, and the descriptors, padded to 32 bytes; `DMACCR.DSL` skips the padding on ETH v2). A buffer a DMA writes should start and end at a 32-byte cache line. Without the feature, such buffers have to be in memory that isn't cached. The USB OTG drivers maintain the memory their DMA uses (`with_dma`) without the feature too.
 - breaking: stm32/eth: with the `dcache` feature, RX buffers must be 32-byte aligned (a pool with `ALIGN = 32`): the driver panics otherwise.
 
 DCMIPP:
@@ -118,6 +118,7 @@ USB:
 - feat: stm32/usb n6: `rcc::Config::hse_div2_osc` selects whether the HSE is halved for the USB PHYs. With `HseDiv2Osc` in `mux.otgphy1sel` or `otgphy2sel`, the PHY takes it straight from the oscillator, and no longer loses packets each time the CPU enters or leaves Sleep.
 - fix: stm32/usb g5: set usb33sv when using the USB peripheral.
 - change: stm32/usb otg: a `Driver` with a high-speed PHY (`new_hs`, `new_hs_dedicated_pins`, `new_hs_ulpi`) makes a high-speed device. It needs the `high-speed` feature of embassy-usb; without it `embassy_usb::Builder::new` panics.
+- feat: stm32/usb-host: `HostDriver::with_dma` moves the data with the OTG core's DMA, in descriptor (scatter/gather) DMA mode where the core supports it, else in buffer DMA mode. On N6 it also makes the OTG peripheral a secure, privileged RIF master, so its DMA can reach the memory of the application.
 - fix: stm32/usb-host: all host channels of the OTG peripheral can be used: 8, 12 or 16 depending on the chip. Before, at most as many pipes as device endpoints could be open at once.
 - fix: stm32/usb g0b0: enable the USB supply (`PWR_CR2.USV`); USB did not work without it.
 - fix: stm32/usb: dropping the `UsbDevice` disables its endpoints before the clock of the OTG core goes off. A task that used an endpoint afterwards read a core without a clock.
