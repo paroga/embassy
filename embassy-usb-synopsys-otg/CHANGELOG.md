@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Host: the RX FIFO gets the FIFO RAM the TX FIFOs don't need: they hold at most one 512-byte non-periodic packet and one 1024-byte periodic packet. Allocating an OUT pipe whose max packet size exceeds its TX FIFO fails instead of hanging.
 - Fix: `Hcfg::frlistlen`/`set_frlistlen` used a 1-bit mask (and the getter shifted the wrong way), so only frame lists of 8 or 32 entries could be set; `Hctsiz::set_schedinfo` wrote bits 15:8 (the descriptor count) instead of bits 7:0.
 - Fix: host full-speed frames lasted one PHY clock more than 1 ms (HFIR.FRIVL counts the clocks of a frame minus one). Adaptive audio devices, which take their sample clock from the frames, slipped samples and played clicks. A high-speed device that connects after a full-speed one gets microframes of 125 us again.
+- Fix: host transfers in flight end with `PipeError::Disconnected` as soon as the device is gone. They waited until somebody called `wait_for_device_event()`, so a transfer on the same task hung forever.
 
 ## 0.5.0 - 2026-12-07
 

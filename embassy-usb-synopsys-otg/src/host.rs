@@ -198,6 +198,21 @@ where
     }
 }
 
+/// The device is gone, or the core disabled its port: end the transfers and streams in flight right
+/// away. While one runs, nobody may be waiting in `wait_for_device_event`.
+fn port_disconnected<M: SharedRawMutex>(state: &HostState<'_, M>) {
+    state
+        .fields
+        .port_event
+        .fetch_or(PORT_EVENT_DISCONNECTED, Ordering::Release);
+    for ch in state.channels {
+        if ch.allocated.load(Ordering::Relaxed) {
+            ch.result.fetch_or(EV_DISCONNECT, Ordering::Release);
+            ch.waker.wake();
+        }
+    }
+}
+
 /// Handle host-mode interrupts.
 ///
 /// # Safety
@@ -245,10 +260,7 @@ where
                 state.fields.port_event.fetch_or(PORT_EVENT_ENABLED, Ordering::Release);
             } else {
                 // Port disabled
-                state
-                    .fields
-                    .port_event
-                    .fetch_or(PORT_EVENT_DISCONNECTED, Ordering::Release);
+                port_disconnected(state);
             }
             state.fields.port_waker.wake();
         }
@@ -271,10 +283,7 @@ where
     // Disconnect interrupt
     if gintsts.discint() {
         r.gintsts().write(|w| w.set_discint(true)); // clear
-        state
-            .fields
-            .port_event
-            .fetch_or(PORT_EVENT_DISCONNECTED, Ordering::Release);
+        port_disconnected(state);
         state.fields.port_waker.wake();
     }
 
