@@ -11,6 +11,8 @@
 //!   sharpness, gamma, gain, white balance, backlight, power line frequency)
 //! - Camera Terminal controls ([`CameraControls`]: auto-exposure mode, exposure time, focus,
 //!   auto-focus, zoom)
+//! - A vendor-specific Extension Unit ([`ExtensionUnit`]): controls of the camera's own, which
+//!   the host's software knows by the unit's GUID
 //! - Method 2 still image capture ([`StillConfig`], [`Camera::take_still_trigger`],
 //!   [`Camera::write_still_frame`])
 //! - Bulk streaming transport ([`Config::bulk`] / [`StreamTransport::Bulk`])
@@ -23,137 +25,42 @@ use embassy_sync::signal::Signal;
 use embassy_usb_driver::EndpointInterval;
 use heapless::Vec;
 
+use super::{
+    BCD_UVC_15, CLOCK_FREQUENCY_HZ, CS_INTERFACE, CT_AE_MODE_CONTROL, CT_EXPOSURE_TIME_ABSOLUTE_CONTROL,
+    CT_FOCUS_ABSOLUTE_CONTROL, CT_FOCUS_AUTO_CONTROL, CT_ZOOM_ABSOLUTE_CONTROL, ERR_INVALID_CONTROL,
+    ERR_INVALID_REQUEST, ERR_INVALID_UNIT, ERR_NO_ERROR, ERR_OUT_OF_RANGE, GET_CUR, GET_DEF, GET_INFO, GET_LEN,
+    GET_MAX, GET_MIN, GET_RES, HEADER_EOF, HEADER_EOH, HEADER_ERR, HEADER_FID, HEADER_PTS, HEADER_SCR, HEADER_STI,
+    INPUT_TERMINAL_ID, ITT_CAMERA, MAX_BULK_PACKET_SIZE_FULL_SPEED, MAX_BULK_PACKET_SIZE_HIGH_SPEED, MAX_FORMATS,
+    MAX_FRAME_INTERVALS, MAX_PACKET_SIZE_FULL_SPEED, MAX_PACKET_SIZE_HIGH_SPEED, MAX_PAYLOAD_SIZE,
+    PAYLOAD_HEADER_LEN_MIN, PAYLOAD_HEADER_LEN_PTS_SCR, PC_PROTOCOL_15, PROCESSING_UNIT_ID,
+    PU_BACKLIGHT_COMPENSATION_CONTROL, PU_BRIGHTNESS_CONTROL, PU_CONTRAST_CONTROL, PU_GAIN_CONTROL, PU_GAMMA_CONTROL,
+    PU_HUE_AUTO_CONTROL, PU_HUE_CONTROL, PU_POWER_LINE_FREQUENCY_CONTROL, PU_SATURATION_CONTROL, PU_SHARPNESS_CONTROL,
+    PU_WHITE_BALANCE_TEMPERATURE_AUTO_CONTROL, PU_WHITE_BALANCE_TEMPERATURE_CONTROL, SC_VIDEO_INTERFACE_COLLECTION,
+    SC_VIDEOCONTROL, SC_VIDEOSTREAMING, SET_CUR, STILL_CONTROL_LEN, STREAM_CONTROL_LEN, StreamControl, TT_STREAMING,
+    USB_CLASS_VIDEO, VC_EXTENSION_UNIT, VC_HEADER, VC_INPUT_TERMINAL, VC_OUTPUT_TERMINAL, VC_PROCESSING_UNIT,
+    VC_REQUEST_ERROR_CODE_CONTROL, VS_COMMIT_CONTROL, VS_FORMAT_FRAME_BASED, VS_FORMAT_MJPEG, VS_FORMAT_UNCOMPRESSED,
+    VS_FRAME_FRAME_BASED, VS_FRAME_MJPEG, VS_FRAME_UNCOMPRESSED, VS_INPUT_HEADER, VS_PROBE_CONTROL,
+    VS_STILL_COMMIT_CONTROL, VS_STILL_IMAGE_FRAME, VS_STILL_IMAGE_TRIGGER_CONTROL, VS_STILL_PROBE_CONTROL, u16_at,
+    u32_at,
+};
+pub use super::{PixelFormat, fourcc_guid};
 use crate::control::{self, InResponse, OutResponse, Recipient, Request, RequestType};
 use crate::descriptor::{SynchronizationType, UsageType};
 use crate::driver::{Driver, Endpoint, EndpointError, EndpointIn, EndpointType};
 use crate::types::InterfaceNumber;
 use crate::{Builder, EndpointOptions, Handler, InterfaceHandler, UsbDeviceSpeed};
 
-const USB_CLASS_VIDEO: u8 = 0x0E;
-const SC_VIDEOCONTROL: u8 = 0x01;
-const SC_VIDEOSTREAMING: u8 = 0x02;
-const SC_VIDEO_INTERFACE_COLLECTION: u8 = 0x03;
-const PC_PROTOCOL_15: u8 = 0x01;
-const BCD_UVC_15: u16 = 0x0150;
-
-const CS_INTERFACE: u8 = 0x24;
-
-// Video control interface descriptor subtypes.
-const VC_HEADER: u8 = 0x01;
-const VC_INPUT_TERMINAL: u8 = 0x02;
-const VC_OUTPUT_TERMINAL: u8 = 0x03;
-const VC_PROCESSING_UNIT: u8 = 0x05;
-
-// Video streaming interface descriptor subtypes.
-const VS_INPUT_HEADER: u8 = 0x01;
-const VS_STILL_IMAGE_FRAME: u8 = 0x03;
-const VS_FORMAT_UNCOMPRESSED: u8 = 0x04;
-const VS_FRAME_UNCOMPRESSED: u8 = 0x05;
-const VS_FORMAT_MJPEG: u8 = 0x06;
-const VS_FRAME_MJPEG: u8 = 0x07;
-const VS_FORMAT_FRAME_BASED: u8 = 0x10;
-const VS_FRAME_FRAME_BASED: u8 = 0x11;
-
-const ITT_CAMERA: u16 = 0x0201;
-const TT_STREAMING: u16 = 0x0101;
-
-// Requests.
-const SET_CUR: u8 = 0x01;
-const GET_CUR: u8 = 0x81;
-const GET_MIN: u8 = 0x82;
-const GET_MAX: u8 = 0x83;
-const GET_RES: u8 = 0x84;
-const GET_LEN: u8 = 0x85;
-const GET_INFO: u8 = 0x86;
-const GET_DEF: u8 = 0x87;
-
-// VideoControl interface control selectors.
-const VC_REQUEST_ERROR_CODE_CONTROL: u8 = 0x02;
-
-// Camera Terminal control selectors.
-const CT_AE_MODE_CONTROL: u8 = 0x02;
-const CT_EXPOSURE_TIME_ABSOLUTE_CONTROL: u8 = 0x04;
-const CT_FOCUS_ABSOLUTE_CONTROL: u8 = 0x06;
-const CT_FOCUS_AUTO_CONTROL: u8 = 0x08;
-const CT_ZOOM_ABSOLUTE_CONTROL: u8 = 0x0B;
-
-// Processing Unit control selectors.
-const PU_BACKLIGHT_COMPENSATION_CONTROL: u8 = 0x01;
-const PU_BRIGHTNESS_CONTROL: u8 = 0x02;
-const PU_CONTRAST_CONTROL: u8 = 0x03;
-const PU_GAIN_CONTROL: u8 = 0x04;
-const PU_POWER_LINE_FREQUENCY_CONTROL: u8 = 0x05;
-const PU_HUE_CONTROL: u8 = 0x06;
-const PU_SATURATION_CONTROL: u8 = 0x07;
-const PU_SHARPNESS_CONTROL: u8 = 0x08;
-const PU_GAMMA_CONTROL: u8 = 0x09;
-const PU_WHITE_BALANCE_TEMPERATURE_CONTROL: u8 = 0x0A;
-const PU_WHITE_BALANCE_TEMPERATURE_AUTO_CONTROL: u8 = 0x0B;
-const PU_HUE_AUTO_CONTROL: u8 = 0x10;
-
-// Video streaming interface control selectors.
-const VS_PROBE_CONTROL: u8 = 0x01;
-const VS_COMMIT_CONTROL: u8 = 0x02;
-const VS_STILL_PROBE_CONTROL: u8 = 0x03;
-const VS_STILL_COMMIT_CONTROL: u8 = 0x04;
-const VS_STILL_IMAGE_TRIGGER_CONTROL: u8 = 0x05;
-
-// VC Request Error Codes [UVC 1.5 4.2.1.2].
-const ERR_NO_ERROR: u8 = 0x00;
-const ERR_OUT_OF_RANGE: u8 = 0x04;
-const ERR_INVALID_UNIT: u8 = 0x05;
-const ERR_INVALID_CONTROL: u8 = 0x06;
-const ERR_INVALID_REQUEST: u8 = 0x07;
-
-const INPUT_TERMINAL_ID: u8 = 1;
-const PROCESSING_UNIT_ID: u8 = 2;
-
-/// `dwClockFrequency` reported in stream control and VC header.
-const CLOCK_FREQUENCY_HZ: u32 = 48_000_000;
-
-/// Minimum stream control size accepted from older UVC 1.0 hosts.
-const STREAM_CONTROL_LEN_V10: usize = 26;
-/// Size of the UVC 1.1 probe/commit control.
-const STREAM_CONTROL_LEN_V11: usize = 34;
-/// Size of the UVC 1.5 probe/commit control.
-const STREAM_CONTROL_LEN: usize = 48;
-/// Size of the UVC still image probe/commit control.
-const STILL_CONTROL_LEN: usize = 11;
-
-/// Payload header lengths and bit flags [UVC 1.5 2.4.3.3].
-const PAYLOAD_HEADER_LEN_MIN: usize = 2;
-const PAYLOAD_HEADER_LEN_PTS: usize = 6;
-const PAYLOAD_HEADER_LEN_PTS_SCR: usize = 12;
-
-const HEADER_FID: u8 = 1 << 0;
-const HEADER_EOF: u8 = 1 << 1;
-const HEADER_PTS: u8 = 1 << 2;
-const HEADER_SCR: u8 = 1 << 3;
-const HEADER_STI: u8 = 1 << 5;
-const HEADER_ERR: u8 = 1 << 6;
-const HEADER_EOH: u8 = 1 << 7;
-
-/// The input header lists one control byte per format, within the 255 byte descriptor limit.
-const MAX_FORMATS: usize = 16;
-
-/// Frame descriptors are at most 255 bytes: 26 (frame-based) plus four per frame interval.
-const MAX_FRAME_INTERVALS: usize = (255 - 26) / 4;
-
-/// Largest packet an isochronous endpoint takes without extra transactions per microframe.
-const MAX_PACKET_SIZE_FULL_SPEED: u16 = 1023;
-const MAX_PACKET_SIZE_HIGH_SPEED: u16 = 1024;
-const MAX_BULK_PACKET_SIZE_FULL_SPEED: u16 = 64;
-const MAX_BULK_PACKET_SIZE_HIGH_SPEED: u16 = 512;
-
-/// The options of the isochronous VideoStreaming endpoint: one packet per frame of up to 1023 bytes
-/// while a high-speed device runs at full speed.
+/// The options of the isochronous VideoStreaming endpoint: `additional_transactions` more
+/// packets per microframe at high speed, and one packet per frame of up to 1023 bytes while a
+/// high-speed device runs at full speed.
 #[allow(unused_variables)]
-fn iso_options(max_packet_size: u16) -> EndpointOptions {
+fn iso_options(max_packet_size: u16, additional_transactions: u8) -> EndpointOptions {
     #[allow(unused_mut)]
     let mut options = EndpointOptions::new();
     #[cfg(feature = "high-speed")]
     {
         options.full_speed_max_packet_size = Some(max_packet_size.min(MAX_PACKET_SIZE_FULL_SPEED));
+        options.additional_transactions = additional_transactions;
     }
     options
 }
@@ -178,72 +85,6 @@ pub enum StreamTransport {
     Isochronous,
     /// Bulk IN endpoint on alternate setting 0 (streaming active once committed).
     Bulk,
-}
-
-/// Builds a standard UVC 16-byte GUID from a 4-character FourCC code.
-pub const fn fourcc_guid(fourcc: [u8; 4]) -> [u8; 16] {
-    [
-        fourcc[0], fourcc[1], fourcc[2], fourcc[3], 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B,
-        0x71,
-    ]
-}
-
-/// The pixel format of a [`Format`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
-pub enum PixelFormat {
-    /// Motion JPEG: each frame is a complete JPEG image.
-    Mjpeg,
-    /// Uncompressed packed YUV 4:2:2, 16 bits per pixel (`Y0 U Y1 V`).
-    Yuy2,
-    /// Uncompressed planar YUV 4:2:0, 12 bits per pixel: the Y plane, then interleaved `U V`.
-    Nv12,
-    /// Uncompressed planar YUV 4:2:0, 12 bits per pixel: Y, then U, then V plane.
-    I420,
-    /// H.264 / AVC elementary stream using `VS_FORMAT_FRAME_BASED` (`H264` GUID).
-    H264,
-    /// Arbitrary frame-based payload format using `VS_FORMAT_FRAME_BASED`.
-    FrameBased {
-        /// Format GUID (see [`fourcc_guid`]).
-        guid: [u8; 16],
-        /// Nominal bits per pixel (e.g. 16).
-        bits_per_pixel: u8,
-        /// `true` for compressed / variable-size frames (`dwBytesPerLine = 0`).
-        variable_size: bool,
-    },
-}
-
-impl PixelFormat {
-    const fn bits_per_pixel(self) -> u8 {
-        match self {
-            PixelFormat::Mjpeg | PixelFormat::Yuy2 | PixelFormat::H264 => 16,
-            PixelFormat::Nv12 | PixelFormat::I420 => 12,
-            PixelFormat::FrameBased { bits_per_pixel, .. } => bits_per_pixel,
-        }
-    }
-
-    const fn is_frame_based(self) -> bool {
-        matches!(self, PixelFormat::H264 | PixelFormat::FrameBased { .. })
-    }
-
-    const fn variable_size(self) -> bool {
-        match self {
-            PixelFormat::H264 => true,
-            PixelFormat::FrameBased { variable_size, .. } => variable_size,
-            _ => false,
-        }
-    }
-
-    const fn guid(self) -> Option<[u8; 16]> {
-        match self {
-            PixelFormat::Mjpeg => None,
-            PixelFormat::Yuy2 => Some(fourcc_guid(*b"YUY2")),
-            PixelFormat::Nv12 => Some(fourcc_guid(*b"NV12")),
-            PixelFormat::I420 => Some(fourcc_guid(*b"I420")),
-            PixelFormat::H264 => Some(fourcc_guid(*b"H264")),
-            PixelFormat::FrameBased { guid, .. } => Some(guid),
-        }
-    }
 }
 
 /// A frame size of a [`Format`], with the frame intervals it supports.
@@ -280,7 +121,7 @@ impl<'d> Frame<'d> {
 
     /// Frame interval in 100 ns units for a frame rate.
     pub const fn interval_for_fps(fps: u32) -> u32 {
-        10_000_000 / fps
+        super::interval_for_fps(fps)
     }
 
     fn frame_size(&self, pixel_format: PixelFormat) -> u32 {
@@ -615,6 +456,93 @@ impl ControlValues {
     }
 }
 
+/// The most controls an [`ExtensionUnit`] has.
+pub const MAX_EXTENSION_CONTROLS: usize = 64;
+
+/// One control of an [`ExtensionUnit`]: an unsigned little-endian value of `len` bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct ExtensionControl {
+    /// Length of the value in bytes: 1, 2 or 4 (`GET_LEN`).
+    pub len: u8,
+    /// Range, step and default of the value, which must fit into `len` bytes.
+    pub range: ControlRange<u32>,
+    /// Whether only the camera sets it, with [`Camera::set_extension_value`]: the host can
+    /// only read it, and does not cache it.
+    pub read_only: bool,
+}
+
+impl ExtensionControl {
+    /// A control that the host sets and reads.
+    pub const fn new(len: u8, range: ControlRange<u32>) -> Self {
+        Self {
+            len,
+            range,
+            read_only: false,
+        }
+    }
+
+    /// A control that the camera sets and the host reads, such as a status.
+    pub const fn read_only(len: u8, range: ControlRange<u32>) -> Self {
+        Self {
+            len,
+            range,
+            read_only: true,
+        }
+    }
+
+    fn assert_valid(&self) {
+        assert!(
+            matches!(self.len, 1 | 2 | 4),
+            "extension controls are 1, 2 or 4 bytes long"
+        );
+        let r = self.range;
+        assert!(
+            r.min <= r.def && r.def <= r.max,
+            "the default of an extension control must be in its range"
+        );
+        assert!(
+            self.len == 4 || r.max >> (8 * self.len) == 0,
+            "the range of an extension control must fit into its length"
+        );
+    }
+}
+
+/// A vendor-specific Extension Unit (`VC_EXTENSION_UNIT`) [UVC 1.5 3.7.2.7], between the camera
+/// terminal, or the Processing Unit, and the streaming output terminal. The host's software
+/// knows its controls by `guid` and their number, the control selector: the first is 1. On
+/// Linux, the `UVCIOC_CTRL_QUERY` ioctl of `uvcvideo` reads and sets them.
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct ExtensionUnit<'d> {
+    /// `guidExtensionCode`, as it is in the descriptor: the first three fields of the GUID's
+    /// text form little-endian.
+    pub guid: [u8; 16],
+    /// The controls, one to [`MAX_EXTENSION_CONTROLS`].
+    pub controls: &'d [ExtensionControl],
+}
+
+impl<'d> ExtensionUnit<'d> {
+    /// An Extension Unit with `controls`, which the host knows by `guid`.
+    pub const fn new(guid: [u8; 16], controls: &'d [ExtensionControl]) -> Self {
+        Self { guid, controls }
+    }
+
+    /// The control of `selector`.
+    fn control(&self, selector: u8) -> Option<&ExtensionControl> {
+        self.controls.get(usize::from(selector).checked_sub(1)?)
+    }
+
+    /// Defaults of the controls.
+    fn defaults(&self) -> [u32; MAX_EXTENSION_CONTROLS] {
+        let mut values = [0; MAX_EXTENSION_CONTROLS];
+        for (v, c) in values.iter_mut().zip(self.controls) {
+            *v = c.range.def;
+        }
+        values
+    }
+}
+
 /// Resolution offered for UVC Method 2 still image capture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -691,8 +619,25 @@ pub struct PayloadTimestamp {
     /// Presentation Time Stamp (`PTS`) in native device clock units (`dwClockFrequency`).
     pub pts: u32,
     /// Optional Source Clock Reference: `(STC, SOF)` where `STC` is the 32-bit device clock
-    /// counter and `SOF` is the 16-bit USB (micro)frame number.
+    /// counter and `SOF` the 11-bit USB frame number (counting milliseconds, also at high speed)
+    /// in which `STC` was sampled. Only the low 11 bits of `SOF` are sent.
+    ///
+    /// With `None` and a [`Clock`] configured, the camera samples it for every packet itself.
     pub scr_stc: Option<(u32, u16)>,
+}
+
+/// The device clock the camera timestamps its payloads in.
+///
+/// With a clock, every payload header carries a Source Clock Reference (`SCR`): the clock's
+/// value and the USB frame number, sampled together just before the packet is queued, so the
+/// host can relate the clock to its own. The presentation time stamps (`PTS`) of
+/// [`PayloadTimestamp`] count in the same clock.
+#[derive(Debug, Clone, Copy)]
+pub struct Clock {
+    /// Frequency of the clock in Hz, reported to the host as `dwClockFrequency`.
+    pub frequency: u32,
+    /// Reads the clock: a free-running 32-bit counter that wraps around.
+    pub now: fn() -> u32,
 }
 
 /// Everything the camera advertises to the host.
@@ -701,16 +646,26 @@ pub struct Config<'d> {
     /// The formats the camera streams, at least one and at most 16. The host numbers them from
     /// one, in this order. The first is the default.
     pub formats: &'d [Format<'d>],
-    /// Packet size of the VideoStreaming endpoint in bytes, including the payload header.
+    /// Packet size of the VideoStreaming endpoint in bytes. A payload, with its header, is one
+    /// packet, or with `additional_transactions` up to three.
     pub max_packet_size: u16,
+    /// High-bandwidth isochronous: the endpoint moves `additional_transactions + 1` packets per
+    /// microframe at high speed, 0 to 2 (0 by default), and the camera a payload of up to as
+    /// many packets. Needs a driver that supports it.
+    pub additional_transactions: u8,
     /// VideoStreaming transport (`Isochronous` by default).
     pub transport: StreamTransport,
     /// Optional Processing Unit (`VC_PROCESSING_UNIT`) controls.
     pub processing_controls: ProcessingControls,
     /// Optional Camera Terminal (`ITT_CAMERA`) controls.
     pub camera_controls: CameraControls,
+    /// Optional vendor-specific Extension Unit.
+    pub extension_unit: Option<ExtensionUnit<'d>>,
     /// Optional Method 2 still image capture configuration.
     pub still: Option<StillConfig<'d>>,
+    /// Optional device clock for `SCR` timestamps. Without it, the camera reports a 48 MHz
+    /// clock and sends `SCR` only when given with [`PayloadTimestamp::scr_stc`].
+    pub clock: Option<Clock>,
 }
 
 impl<'d> Config<'d> {
@@ -729,11 +684,22 @@ impl<'d> Config<'d> {
         Self {
             formats,
             max_packet_size: speed_max_packet_size(transport, speed),
+            additional_transactions: 0,
             transport,
             processing_controls: ProcessingControls::none(),
             camera_controls: CameraControls::none(),
+            extension_unit: None,
             still: None,
+            clock: None,
         }
+    }
+
+    /// Sends up to `packets` packets per microframe, 1 to 3, over a high-bandwidth isochronous
+    /// endpoint at high speed: up to 24 MB/s with three packets of 1024 bytes. See
+    /// [`Self::additional_transactions`].
+    pub const fn with_packets_per_microframe(mut self, packets: u8) -> Self {
+        self.additional_transactions = packets.saturating_sub(1);
+        self
     }
 
     /// Configures Processing Unit (`VC_PROCESSING_UNIT`) controls.
@@ -748,9 +714,22 @@ impl<'d> Config<'d> {
         self
     }
 
+    /// Adds a vendor-specific [`ExtensionUnit`].
+    pub const fn with_extension_unit(mut self, unit: ExtensionUnit<'d>) -> Self {
+        self.extension_unit = Some(unit);
+        self
+    }
+
     /// Enables Method 2 still image capture.
     pub const fn with_still(mut self, still: StillConfig<'d>) -> Self {
         self.still = Some(still);
+        self
+    }
+
+    /// Timestamps the payloads with the device clock `now`, counting at `frequency` Hz. See
+    /// [`Clock`].
+    pub const fn with_clock(mut self, frequency: u32, now: fn() -> u32) -> Self {
+        self.clock = Some(Clock { frequency, now });
         self
     }
 }
@@ -765,102 +744,6 @@ pub struct StreamSettings<'d> {
     pub frame: &'d Frame<'d>,
     /// The frame interval in 100 ns units.
     pub frame_interval: u32,
-}
-
-/// The UVC 1.5 probe/commit control (48 bytes) [UVC 1.5 4.3.1.1].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-struct StreamControl {
-    hint: u16,
-    format_index: u8,
-    frame_index: u8,
-    frame_interval: u32,
-    key_frame_rate: u16,
-    p_frame_rate: u16,
-    comp_quality: u16,
-    comp_window_size: u16,
-    delay: u16,
-    max_video_frame_size: u32,
-    max_payload_transfer_size: u32,
-    clock_frequency: u32,
-    framing_info: u8,
-    preferred_version: u8,
-    min_version: u8,
-    max_version: u8,
-    usage: u8,
-    bit_depth_luma: u8,
-    settings: u8,
-    max_number_of_ref_frames_plus1: u8,
-    rate_control_modes: u16,
-    layout_per_stream: u64,
-}
-
-impl StreamControl {
-    /// Parses a probe/commit control sent by the host (48 bytes for UVC 1.5, also tolerating
-    /// shorter 26/34-byte proposals).
-    fn parse(data: &[u8]) -> Option<Self> {
-        if data.len() < STREAM_CONTROL_LEN_V10 {
-            return None;
-        }
-        let u16_at = |i: usize| u16::from_le_bytes([data[i], data[i + 1]]);
-        let u32_at = |i: usize| u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
-        let v11 = data.len() >= STREAM_CONTROL_LEN_V11;
-        let v15 = data.len() >= STREAM_CONTROL_LEN;
-        Some(Self {
-            hint: u16_at(0),
-            format_index: data[2],
-            frame_index: data[3],
-            frame_interval: u32_at(4),
-            key_frame_rate: u16_at(8),
-            p_frame_rate: u16_at(10),
-            comp_quality: u16_at(12),
-            comp_window_size: u16_at(14),
-            delay: u16_at(16),
-            max_video_frame_size: u32_at(18),
-            max_payload_transfer_size: u32_at(22),
-            clock_frequency: if v11 { u32_at(26) } else { 0 },
-            framing_info: if v11 { data[30] } else { 0 },
-            preferred_version: if v11 { data[31] } else { 0 },
-            min_version: if v11 { data[32] } else { 0 },
-            max_version: if v11 { data[33] } else { 0 },
-            usage: if v15 { data[34] } else { 0 },
-            bit_depth_luma: if v15 { data[35] } else { 0 },
-            settings: if v15 { data[36] } else { 0 },
-            max_number_of_ref_frames_plus1: if v15 { data[37] } else { 0 },
-            rate_control_modes: if v15 { u16_at(38) } else { 0 },
-            layout_per_stream: if v15 {
-                u64::from_le_bytes(data[40..48].try_into().unwrap())
-            } else {
-                0
-            },
-        })
-    }
-
-    fn to_bytes(self) -> [u8; STREAM_CONTROL_LEN] {
-        let mut b = [0u8; STREAM_CONTROL_LEN];
-        b[0..2].copy_from_slice(&self.hint.to_le_bytes());
-        b[2] = self.format_index;
-        b[3] = self.frame_index;
-        b[4..8].copy_from_slice(&self.frame_interval.to_le_bytes());
-        b[8..10].copy_from_slice(&self.key_frame_rate.to_le_bytes());
-        b[10..12].copy_from_slice(&self.p_frame_rate.to_le_bytes());
-        b[12..14].copy_from_slice(&self.comp_quality.to_le_bytes());
-        b[14..16].copy_from_slice(&self.comp_window_size.to_le_bytes());
-        b[16..18].copy_from_slice(&self.delay.to_le_bytes());
-        b[18..22].copy_from_slice(&self.max_video_frame_size.to_le_bytes());
-        b[22..26].copy_from_slice(&self.max_payload_transfer_size.to_le_bytes());
-        b[26..30].copy_from_slice(&self.clock_frequency.to_le_bytes());
-        b[30] = self.framing_info;
-        b[31] = self.preferred_version;
-        b[32] = self.min_version;
-        b[33] = self.max_version;
-        b[34] = self.usage;
-        b[35] = self.bit_depth_luma;
-        b[36] = self.settings;
-        b[37] = self.max_number_of_ref_frames_plus1;
-        b[38..40].copy_from_slice(&self.rate_control_modes.to_le_bytes());
-        b[40..48].copy_from_slice(&self.layout_per_stream.to_le_bytes());
-        b
-    }
 }
 
 /// 11-byte Still Image Probe/Commit control [UVC 1.5 4.3.1.2].
@@ -882,8 +765,8 @@ impl StillControl {
             format_index: data[0],
             frame_index: data[1],
             compression_index: data[2],
-            max_video_frame_size: u32::from_le_bytes([data[3], data[4], data[5], data[6]]),
-            max_payload_transfer_size: u32::from_le_bytes([data[7], data[8], data[9], data[10]]),
+            max_video_frame_size: u32_at(data, 3),
+            max_payload_transfer_size: u32_at(data, 7),
         })
     }
 
@@ -902,11 +785,14 @@ impl StillControl {
 #[derive(Clone, Copy)]
 struct Catalog<'d> {
     formats: &'d [Format<'d>],
-    max_packet_size: u16,
+    /// The largest payload of a (micro)frame, or of a bulk transfer.
+    max_payload_size: u32,
     transport: StreamTransport,
     processing_controls: ProcessingControls,
     camera_controls: CameraControls,
+    extension_unit: Option<ExtensionUnit<'d>>,
     still: Option<StillConfig<'d>>,
+    clock_frequency: u32,
 }
 
 impl<'d> Catalog<'d> {
@@ -918,8 +804,8 @@ impl<'d> Catalog<'d> {
             frame_index,
             frame_interval,
             max_video_frame_size: frame.frame_size(format.pixel_format),
-            max_payload_transfer_size: self.max_packet_size as u32,
-            clock_frequency: CLOCK_FREQUENCY_HZ,
+            max_payload_transfer_size: self.max_payload_size,
+            clock_frequency: self.clock_frequency,
             // Every payload has the frame ID and end-of-frame bits.
             framing_info: 0b11,
             preferred_version: 0x01,
@@ -981,7 +867,7 @@ impl<'d> Catalog<'d> {
             frame_index,
             compression_index,
             max_video_frame_size: still.frame_size(frame_index, self.formats[format_index as usize - 1].pixel_format),
-            max_payload_transfer_size: self.max_packet_size as u32,
+            max_payload_transfer_size: self.max_payload_size,
         }
     }
 
@@ -1027,19 +913,31 @@ impl<'d> Catalog<'d> {
         self.still_control_for(format_index, frame_index, compression_index)
     }
 
-    const fn output_terminal_id(&self) -> u8 {
-        if self.processing_controls.is_any_enabled() {
-            3
-        } else {
-            2
-        }
-    }
-
-    const fn output_source_id(&self) -> u8 {
+    /// The unit before the Extension Unit, or before the output terminal without one.
+    const fn last_unit_id(&self) -> u8 {
         if self.processing_controls.is_any_enabled() {
             PROCESSING_UNIT_ID
         } else {
             INPUT_TERMINAL_ID
+        }
+    }
+
+    /// The Extension Unit's ID, after the units before it.
+    const fn extension_unit_id(&self) -> Option<u8> {
+        match self.extension_unit {
+            Some(_) => Some(self.last_unit_id() + 1),
+            None => None,
+        }
+    }
+
+    const fn output_terminal_id(&self) -> u8 {
+        self.output_source_id() + 1
+    }
+
+    const fn output_source_id(&self) -> u8 {
+        match self.extension_unit_id() {
+            Some(id) => id,
+            None => self.last_unit_id(),
         }
     }
 }
@@ -1055,6 +953,11 @@ struct Inner {
     streaming: bool,
     controls: ControlValues,
     controls_changed: bool,
+    /// Values of the Extension Unit's controls, from selector 1.
+    extension_values: [u32; MAX_EXTENSION_CONTROLS],
+    /// The Extension Unit's controls the host set since the camera last asked: bit `n - 1`
+    /// for selector `n`.
+    extension_changed: u64,
     vc_error_code: u8,
 }
 
@@ -1077,12 +980,39 @@ impl<'d> Shared<'d> {
         self.inner.lock(|cell| cell.get())
     }
 
+    /// `values`, with the controls that the host sets at their defaults.
+    fn extension_defaults(&self, mut values: [u32; MAX_EXTENSION_CONTROLS]) -> [u32; MAX_EXTENSION_CONTROLS] {
+        if let Some(unit) = self.catalog.extension_unit {
+            for (v, c) in values.iter_mut().zip(unit.controls) {
+                if !c.read_only {
+                    *v = c.range.def;
+                }
+            }
+        }
+        values
+    }
+
+    /// The Extension Unit's controls that the host sets, as in `Inner::extension_changed`.
+    fn extension_writable(&self) -> u64 {
+        let Some(unit) = self.catalog.extension_unit else {
+            return 0;
+        };
+        let mut bits = 0;
+        for (i, c) in unit.controls.iter().enumerate() {
+            if !c.read_only {
+                bits |= 1 << i;
+            }
+        }
+        bits
+    }
+
     fn restore_defaults(&self) {
         let default = self.catalog.default_control();
         let default_still = self.catalog.default_still_control();
         let default_controls =
             ControlValues::from_config(&self.catalog.processing_controls, &self.catalog.camera_controls);
         self.inner.lock(|cell| {
+            let old = cell.get();
             cell.set(Inner {
                 probe: default,
                 commit: default,
@@ -1092,6 +1022,9 @@ impl<'d> Shared<'d> {
                 streaming: false,
                 controls: default_controls,
                 controls_changed: false,
+                // The camera's own values stay, and the host's go back to their defaults.
+                extension_values: self.extension_defaults(old.extension_values),
+                extension_changed: old.extension_changed | self.extension_writable(),
                 vc_error_code: ERR_NO_ERROR,
             })
         });
@@ -1365,7 +1298,36 @@ impl<'d> Control<'d> {
             return Some(InResponse::Rejected);
         }
 
-        let query = if entity_id == INPUT_TERMINAL_ID {
+        let query = if Some(entity_id) == self.shared.catalog.extension_unit_id() {
+            let unit = self.shared.catalog.extension_unit.unwrap();
+            match unit.control(selector) {
+                None => ControlQuery::UnsupportedControl,
+                Some(c) => {
+                    let len = usize::from(c.len);
+                    let r = c.range;
+                    match req.request {
+                        GET_CUR => ControlQuery::Value {
+                            len,
+                            raw: inner.extension_values[usize::from(selector) - 1],
+                        },
+                        GET_MIN => ControlQuery::Value { len, raw: r.min },
+                        GET_MAX => ControlQuery::Value { len, raw: r.max },
+                        GET_RES => ControlQuery::Value { len, raw: r.res },
+                        GET_DEF => ControlQuery::Value { len, raw: r.def },
+                        GET_LEN => ControlQuery::Value {
+                            len: 2,
+                            raw: u32::from(c.len),
+                        },
+                        // GET only, and changes by itself (autoupdate), or GET and SET.
+                        GET_INFO => ControlQuery::Value {
+                            len: 1,
+                            raw: if c.read_only { 0b1001 } else { 0b11 },
+                        },
+                        _ => ControlQuery::UnsupportedRequest,
+                    }
+                }
+            }
+        } else if entity_id == INPUT_TERMINAL_ID {
             let ct = self.shared.catalog.camera_controls;
             match selector {
                 CT_AE_MODE_CONTROL => match ct.ae_mode {
@@ -1478,7 +1440,7 @@ impl<'d> Control<'d> {
             self.set_vc_error(ERR_INVALID_REQUEST);
             return OutResponse::Rejected;
         }
-        let v = u16::from_le_bytes([data[0], data[1]]);
+        let v = u16_at(data, 0);
         if v < r.min || v > r.max {
             self.set_vc_error(ERR_OUT_OF_RANGE);
             return OutResponse::Rejected;
@@ -1521,6 +1483,31 @@ impl<'d> Control<'d> {
         self.apply_vc_update(|c| apply(c, v))
     }
 
+    fn set_extension(&self, selector: u8, data: &[u8]) -> OutResponse {
+        let unit = self.shared.catalog.extension_unit.unwrap();
+        let Some(c) = unit.control(selector) else {
+            self.set_vc_error(ERR_INVALID_CONTROL);
+            return OutResponse::Rejected;
+        };
+        if c.read_only || data.len() != usize::from(c.len) {
+            self.set_vc_error(ERR_INVALID_REQUEST);
+            return OutResponse::Rejected;
+        }
+        let mut raw = [0; 4];
+        raw[..data.len()].copy_from_slice(data);
+        let v = u32::from_le_bytes(raw);
+        if v < c.range.min || v > c.range.max {
+            self.set_vc_error(ERR_OUT_OF_RANGE);
+            return OutResponse::Rejected;
+        }
+        self.shared.update(|inner| {
+            inner.extension_values[usize::from(selector) - 1] = v;
+            inner.extension_changed |= 1 << (selector - 1);
+            inner.vc_error_code = ERR_NO_ERROR;
+        });
+        OutResponse::Accepted
+    }
+
     fn handle_vc_set(&mut self, req: Request, data: &[u8]) -> Option<OutResponse> {
         if req.request != SET_CUR {
             self.set_vc_error(ERR_INVALID_REQUEST);
@@ -1528,6 +1515,10 @@ impl<'d> Control<'d> {
         }
         let entity_id = (req.index >> 8) as u8;
         let selector = (req.value >> 8) as u8;
+
+        if Some(entity_id) == self.shared.catalog.extension_unit_id() {
+            return Some(self.set_extension(selector, data));
+        }
 
         if entity_id == INPUT_TERMINAL_ID {
             let ct = self.shared.catalog.camera_controls;
@@ -1543,7 +1534,7 @@ impl<'d> Control<'d> {
                 }
                 CT_EXPOSURE_TIME_ABSOLUTE_CONTROL if ct.exposure_time_abs.is_some() && data.len() == 4 => {
                     let r = ct.exposure_time_abs.unwrap();
-                    let v = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+                    let v = u32_at(data, 0);
                     if v < r.min || v > r.max {
                         self.set_vc_error(ERR_OUT_OF_RANGE);
                         OutResponse::Rejected
@@ -1665,10 +1656,11 @@ impl<'d> InterfaceHandler for Control<'d> {
 pub struct Camera<'d, D: Driver<'d>> {
     endpoint: D::EndpointIn,
     shared: &'d Shared<'d>,
-    max_packet_size: usize,
+    max_payload_size: usize,
     transport: StreamTransport,
     /// The frame ID bit of the frame being sent.
     frame_id: bool,
+    clock: Option<Clock>,
 }
 
 impl<'d, D: Driver<'d>> Camera<'d, D> {
@@ -1679,15 +1671,19 @@ impl<'d, D: Driver<'d>> Camera<'d, D> {
     /// If `config` has no format or more than 16, a format without a frame or with more than
     /// 255, a frame of zero size or without a frame interval or with more than 57, a zero frame
     /// interval, invalid still image configuration, a packet size below 13 or above the speed's
-    /// limit, or the `control_buf` of the builder is smaller than 48 bytes.
+    /// limit, additional transactions for bulk, at full speed, above 2 or which the driver doesn't
+    /// support, or the `control_buf` of the builder is smaller than 48 bytes.
     pub fn new(builder: &mut Builder<'d, D>, state: &'d mut State<'d>, config: Config<'d>) -> Self {
         let Config {
             formats,
             max_packet_size,
+            additional_transactions,
             transport,
             processing_controls,
             camera_controls,
+            extension_unit,
             still,
+            clock,
         } = config;
 
         assert!(
@@ -1701,6 +1697,14 @@ impl<'d, D: Driver<'d>> Camera<'d, D> {
                 "between one and 255 frames per format"
             );
             format.frames.iter().for_each(Frame::assert_valid);
+        }
+        if let Some(unit) = extension_unit {
+            assert!(
+                (1..=MAX_EXTENSION_CONTROLS).contains(&unit.controls.len()),
+                "between one and {} extension controls",
+                MAX_EXTENSION_CONTROLS
+            );
+            unit.controls.iter().for_each(ExtensionControl::assert_valid);
         }
         if let Some(still_cfg) = still {
             assert!(
@@ -1719,6 +1723,14 @@ impl<'d, D: Driver<'d>> Camera<'d, D> {
             speed_limit
         );
         assert!(
+            additional_transactions == 0
+                || (additional_transactions <= 2
+                    && transport == StreamTransport::Isochronous
+                    && speed_limit == MAX_PACKET_SIZE_HIGH_SPEED),
+            "additional transactions, at most 2, only for isochronous endpoints at high speed"
+        );
+        let max_payload_size = usize::from(max_packet_size) * (usize::from(additional_transactions) + 1);
+        assert!(
             builder.control_buf_len() >= STREAM_CONTROL_LEN,
             "the control buffer must hold a {} byte stream control",
             STREAM_CONTROL_LEN
@@ -1726,26 +1738,35 @@ impl<'d, D: Driver<'d>> Camera<'d, D> {
 
         let catalog = Catalog {
             formats,
-            max_packet_size,
+            max_payload_size: max_payload_size as u32,
             transport,
             processing_controls,
             camera_controls,
+            extension_unit,
             still,
+            clock_frequency: clock.map_or(CLOCK_FREQUENCY_HZ, |c| c.frequency),
         };
 
         let mut func = builder.function(USB_CLASS_VIDEO, SC_VIDEO_INTERFACE_COLLECTION, PC_PROTOCOL_15);
 
-        // Video control interface: Camera Input Terminal -> [Processing Unit] -> Streaming Output Terminal.
+        // Video control interface: Camera Input Terminal -> [Processing Unit] -> [Extension Unit]
+        // -> Streaming Output Terminal.
         let mut vc = func.interface();
         let vc_number = vc.interface_number();
         let vs_number = InterfaceNumber::new(vc_number.0 + 1);
         let mut alt = vc.alt_setting(USB_CLASS_VIDEO, SC_VIDEOCONTROL, PC_PROTOCOL_15, None);
         alt.descriptors_then_patch(
             |alt| {
-                alt.descriptor(CS_INTERFACE, &vc_header(vs_number));
+                alt.descriptor(CS_INTERFACE, &vc_header(vs_number, catalog.clock_frequency));
                 alt.descriptor(CS_INTERFACE, &camera_input_terminal(&camera_controls));
                 if processing_controls.is_any_enabled() {
                     alt.descriptor(CS_INTERFACE, &processing_unit(&processing_controls));
+                }
+                if let (Some(unit), Some(id)) = (extension_unit, catalog.extension_unit_id()) {
+                    alt.descriptor(
+                        CS_INTERFACE,
+                        &extension_unit_descriptor(&unit, id, catalog.last_unit_id()),
+                    );
                 }
                 alt.descriptor(
                     CS_INTERFACE,
@@ -1769,10 +1790,14 @@ impl<'d, D: Driver<'d>> Camera<'d, D> {
                 None,
                 max_packet_size,
                 EndpointInterval::NONE,
-                iso_options(max_packet_size),
+                iso_options(max_packet_size, additional_transactions),
             ),
             StreamTransport::Bulk => alt0.endpoint_bulk_in(None, EndpointOptions::new()),
         };
+        assert!(
+            endpoint.info().additional_transactions == additional_transactions,
+            "the driver doesn't support additional transactions on isochronous endpoints"
+        );
         let endpoint_address = endpoint.info().addr.into();
         alt0.descriptors_then_patch(
             |alt| {
@@ -1832,6 +1857,8 @@ impl<'d, D: Driver<'d>> Camera<'d, D> {
                 streaming: false,
                 controls: ControlValues::from_config(&processing_controls, &camera_controls),
                 controls_changed: false,
+                extension_values: extension_unit.map_or([0; MAX_EXTENSION_CONTROLS], |u| u.defaults()),
+                extension_changed: 0,
                 vc_error_code: ERR_NO_ERROR,
             })),
             changed: Signal::new(),
@@ -1845,9 +1872,10 @@ impl<'d, D: Driver<'d>> Camera<'d, D> {
         Self {
             endpoint,
             shared,
-            max_packet_size: max_packet_size as usize,
+            max_payload_size,
             transport,
             frame_id: false,
+            clock,
         }
     }
 
@@ -1877,6 +1905,32 @@ impl<'d, D: Driver<'d>> Camera<'d, D> {
             }
         });
         updated
+    }
+
+    /// The value of the [`ExtensionUnit`]'s control `selector`, from 1, if it has one.
+    pub fn extension_value(&self, selector: u8) -> Option<u32> {
+        self.shared.catalog.extension_unit?.control(selector)?;
+        Some(self.shared.get().extension_values[usize::from(selector) - 1])
+    }
+
+    /// Set the [`ExtensionUnit`]'s control `selector`, from 1, to `value`, which the host reads:
+    /// for a [`read_only`](ExtensionControl::read_only) control, such as a status. Does nothing
+    /// if it has no such control.
+    pub fn set_extension_value(&self, selector: u8, value: u32) {
+        if self.extension_value(selector).is_some() {
+            self.shared
+                .update(|inner| inner.extension_values[usize::from(selector) - 1] = value);
+        }
+    }
+
+    /// The [`ExtensionUnit`]'s controls that the host set since the last call, or that went
+    /// back to their defaults on a reset: bit `n - 1` for selector `n`. Their values are in
+    /// [`extension_value`](Self::extension_value).
+    pub fn take_extension_changed(&self) -> u64 {
+        let mut changed = 0;
+        self.shared
+            .update(|inner| changed = core::mem::take(&mut inner.extension_changed));
+        changed
     }
 
     /// Returns and clears the committed [`StillSettings`] if the host triggered a Method 2
@@ -1963,34 +2017,46 @@ impl<'d, D: Driver<'d>> Camera<'d, D> {
 
     fn start_payload(&mut self, still: bool, timestamp: Option<PayloadTimestamp>) -> FrameWriter<'_, 'd, D> {
         self.frame_id = !self.frame_id;
-        let header_len = match timestamp {
-            None => PAYLOAD_HEADER_LEN_MIN,
-            Some(PayloadTimestamp { scr_stc: None, .. }) => PAYLOAD_HEADER_LEN_PTS,
-            Some(PayloadTimestamp { scr_stc: Some(_), .. }) => PAYLOAD_HEADER_LEN_PTS_SCR,
-        };
-        let mut packet = [0u8; MAX_PACKET_SIZE_HIGH_SPEED as usize];
+        let mut packet = [0u8; MAX_PAYLOAD_SIZE];
         let mut flags = HEADER_EOH | if self.frame_id { HEADER_FID } else { 0 };
         if still {
             flags |= HEADER_STI;
         }
+        let mut header_len = PAYLOAD_HEADER_LEN_MIN;
         if let Some(ts) = timestamp {
             flags |= HEADER_PTS;
-            packet[2..6].copy_from_slice(&ts.pts.to_le_bytes());
-            if let Some((stc, sof)) = ts.scr_stc {
+            packet[header_len..header_len + 4].copy_from_slice(&ts.pts.to_le_bytes());
+            header_len += 4;
+        }
+
+        // The Source Clock Reference: given, sampled for every packet, or none.
+        let mut clock = None;
+        match (timestamp.and_then(|ts| ts.scr_stc), self.clock) {
+            (Some((stc, sof)), _) => {
                 flags |= HEADER_SCR;
-                packet[6..10].copy_from_slice(&stc.to_le_bytes());
-                packet[10..12].copy_from_slice(&sof.to_le_bytes());
+                write_scr(&mut packet[header_len..header_len + SCR_LEN], stc, sof);
+                header_len += SCR_LEN;
             }
+            // Only while the driver knows the frame number: without it, the host can't use the SCR.
+            (None, Some(c)) if self.endpoint.frame_number().is_some() => {
+                flags |= HEADER_SCR;
+                clock = Some((c.now, header_len));
+                header_len += SCR_LEN;
+            }
+            _ => {}
         }
         packet[0] = header_len as u8;
         packet[1] = flags;
 
-        // A high-speed device's isochronous packets are smaller while it runs at full speed.
+        // What the endpoint takes in a (micro)frame: a high-speed device's isochronous packets are
+        // smaller while it runs at full speed.
         let max_packet_size = match self.transport {
-            StreamTransport::Isochronous => self
-                .max_packet_size
-                .min(usize::from(self.endpoint.info().max_packet_size)),
-            StreamTransport::Bulk => self.max_packet_size,
+            StreamTransport::Isochronous => {
+                let info = self.endpoint.info();
+                let payload = usize::from(info.max_packet_size) * (usize::from(info.additional_transactions) + 1);
+                self.max_payload_size.min(payload)
+            }
+            StreamTransport::Bulk => self.max_payload_size,
         };
 
         FrameWriter {
@@ -2000,18 +2066,34 @@ impl<'d, D: Driver<'d>> Camera<'d, D> {
             filled: header_len,
             max_packet_size,
             is_bulk: self.transport == StreamTransport::Bulk,
+            clock,
+            sof: 0,
         }
     }
+}
+
+/// Length of the Source Clock Reference in a payload header.
+const SCR_LEN: usize = 6;
+
+/// Writes a Source Clock Reference: the clock value `stc`, sampled in the 11-bit frame `sof`.
+fn write_scr(scr: &mut [u8], stc: u32, sof: u16) {
+    scr[0..4].copy_from_slice(&stc.to_le_bytes());
+    // Bits 11 to 15 are reserved.
+    scr[4..6].copy_from_slice(&(sof & 0x7FF).to_le_bytes());
 }
 
 /// Streaming writer for a single UVC video or still image frame.
 pub struct FrameWriter<'a, 'd, D: Driver<'d>> {
     endpoint: &'a mut D::EndpointIn,
-    packet: [u8; MAX_PACKET_SIZE_HIGH_SPEED as usize],
+    packet: [u8; MAX_PAYLOAD_SIZE],
     header_len: usize,
     filled: usize,
     max_packet_size: usize,
     is_bulk: bool,
+    /// The clock to sample the `SCR` with, and where the `SCR` is in the header.
+    clock: Option<(fn() -> u32, usize)>,
+    /// The last frame number, for when the driver no longer knows it.
+    sof: u16,
 }
 
 impl<'a, 'd, D: Driver<'d>> FrameWriter<'a, 'd, D> {
@@ -2026,9 +2108,7 @@ impl<'a, 'd, D: Driver<'d>> FrameWriter<'a, 'd, D> {
 
             // Only flush when more bytes remain so `finish` can attach EOF to the final packet.
             if self.filled == self.max_packet_size && !chunk.is_empty() {
-                self.endpoint
-                    .write_transfer(&self.packet[..self.max_packet_size], false)
-                    .await?;
+                self.send(false).await?;
                 self.filled = self.header_len;
             }
         }
@@ -2037,29 +2117,64 @@ impl<'a, 'd, D: Driver<'d>> FrameWriter<'a, 'd, D> {
 
     /// Finishes the frame by sending the final packet with `EOF` set (and a ZLP for Bulk if needed).
     pub async fn finish(mut self) -> Result<(), EndpointError> {
+        // The host may collect only the first packets of a payload (see `send`), and the end of
+        // the frame must not be in those: it goes in a payload of its own, which is one packet.
+        if !self.is_bulk && self.filled > usize::from(self.endpoint.info().max_packet_size) {
+            self.send(false).await?;
+            self.filled = self.header_len;
+        }
         self.packet[1] |= HEADER_EOF;
-        self.endpoint
-            .write_transfer(&self.packet[..self.filled], self.is_bulk)
-            .await?;
-        Ok(())
+        self.send(self.is_bulk).await
     }
 
     /// Aborts the frame by sending the final packet with `ERR | EOF` set so the host discards it.
     pub async fn abort(mut self) -> Result<(), EndpointError> {
         self.packet[1] |= HEADER_ERR | HEADER_EOF;
-        self.endpoint
-            .write_transfer(&self.packet[..self.filled], self.is_bulk)
-            .await?;
-        Ok(())
+        // In one packet, as in `finish`. The host discards the data.
+        if !self.is_bulk && self.filled > usize::from(self.endpoint.info().max_packet_size) {
+            self.filled = self.header_len;
+        }
+        self.send(self.is_bulk).await
+    }
+
+    /// Sends the payload, and what the host left of it in another one: it may collect only the
+    /// first packets of a high-bandwidth endpoint's microframe.
+    async fn send(&mut self, zlp: bool) -> Result<(), EndpointError> {
+        loop {
+            self.stamp();
+            if self.is_bulk {
+                return self.endpoint.write_transfer(&self.packet[..self.filled], zlp).await;
+            }
+            let sent = self.endpoint.write_isochronous(&self.packet[..self.filled]).await?;
+            if sent >= self.filled {
+                return Ok(());
+            }
+            // The header went out with the first packet.
+            self.packet
+                .copy_within(sent.max(self.header_len)..self.filled, self.header_len);
+            self.filled -= sent.max(self.header_len) - self.header_len;
+        }
+    }
+
+    /// Stamps the packet with the clock, if any.
+    fn stamp(&mut self) {
+        if let Some((now, at)) = self.clock {
+            // The clock and the frame number together, with no interrupt in between, as close to
+            // the transfer as possible.
+            let endpoint = &self.endpoint;
+            let (stc, sof) = critical_section::with(|_| (now(), endpoint.frame_number()));
+            self.sof = sof.unwrap_or(self.sof);
+            write_scr(&mut self.packet[at..at + SCR_LEN], stc, self.sof);
+        }
     }
 }
 
-fn vc_header(video_streaming: InterfaceNumber) -> [u8; 11] {
+fn vc_header(video_streaming: InterfaceNumber, clock_frequency: u32) -> [u8; 11] {
     let mut d = [0; 11];
     d[0] = VC_HEADER;
     d[1..3].copy_from_slice(&BCD_UVC_15.to_le_bytes());
     // d[3..5]: wTotalLength, patched.
-    d[5..9].copy_from_slice(&CLOCK_FREQUENCY_HZ.to_le_bytes());
+    d[5..9].copy_from_slice(&clock_frequency.to_le_bytes());
     d[9] = 1; // bInCollection
     d[10] = video_streaming.0;
     d
@@ -2084,6 +2199,21 @@ fn processing_unit(controls: &ProcessingControls) -> [u8; 11] {
     // d[3..5]: wMaxMultiplier = 0
     d[5] = 3; // bControlSize
     d[6..9].copy_from_slice(&controls.bm_controls());
+    d
+}
+
+fn extension_unit_descriptor(unit: &ExtensionUnit, unit_id: u8, source_id: u8) -> [u8; 31] {
+    let mut d = [0; 31];
+    d[0] = VC_EXTENSION_UNIT;
+    d[1] = unit_id;
+    d[2..18].copy_from_slice(&unit.guid);
+    d[18] = unit.controls.len() as u8; // bNumControls
+    d[19] = 1; // bNrInPins
+    d[20] = source_id; // baSourceID(1)
+    d[21] = 8; // bControlSize
+    // bmControls: selectors 1 to n.
+    d[22..30].copy_from_slice(&(u64::MAX >> (64 - unit.controls.len())).to_le_bytes());
+    // iExtension: none.
     d
 }
 
@@ -2208,6 +2338,7 @@ fn still_image_frame_descriptor(still: &StillConfig) -> Vec<u8, 255> {
 mod tests {
     extern crate std;
 
+    use super::super::{STREAM_CONTROL_LEN_V10, STREAM_CONTROL_LEN_V11};
     use super::*;
     use crate::device::test_utils::TestDriver;
 
@@ -2219,19 +2350,24 @@ mod tests {
     ];
     const CATALOG: Catalog = Catalog {
         formats: &FORMATS,
-        max_packet_size: 1023,
+        max_payload_size: 1023,
         transport: StreamTransport::Isochronous,
         processing_controls: ProcessingControls::none(),
         camera_controls: CameraControls::none(),
+        extension_unit: None,
         still: None,
+        clock_frequency: CLOCK_FREQUENCY_HZ,
     };
 
     #[test]
     fn unit_descriptors_match_spec_lengths() {
-        assert_eq!(2 + vc_header(InterfaceNumber(1)).len(), 13);
+        assert_eq!(2 + vc_header(InterfaceNumber(1), CLOCK_FREQUENCY_HZ).len(), 13);
         assert_eq!(2 + camera_input_terminal(&CameraControls::none()).len(), 18);
         assert_eq!(2 + processing_unit(&ProcessingControls::none()).len(), 13);
         assert_eq!(2 + streaming_output_terminal(2, 1).len(), 9);
+        let unit = ExtensionUnit::new([0; 16], &XU_CONTROLS);
+        // 24 + p + n, with one input pin and eight bytes of bmControls.
+        assert_eq!(2 + extension_unit_descriptor(&unit, 3, 2).len(), 33);
         assert_eq!(2 + vs_input_header(2, 0x81, 2, false).len(), 13 + 2);
     }
 
@@ -2264,19 +2400,33 @@ mod tests {
         assert_eq!(hd[0], VS_FORMAT_FRAME_BASED);
         assert_eq!(&hd[3..7], b"H264");
         assert_eq!(hd[25], 1);
+
+        let guid = fourcc_guid(*b"UYVY");
+        let uyvy = Format::new(
+            PixelFormat::Uncompressed {
+                guid,
+                bits_per_pixel: 16,
+            },
+            &FRAMES,
+        );
+        let ud = format_descriptor(&uyvy, 1);
+        assert_eq!(ud[0], VS_FORMAT_UNCOMPRESSED);
+        assert_eq!(&ud[3..19], &guid);
+        assert_eq!(ud[19], 16);
+        assert_eq!(2 + ud.len(), 27);
     }
 
     #[test]
     fn frame_descriptor_fields() {
         let d = frame_descriptor(&FORMATS[0], &FRAMES[0], 1);
         assert_eq!(d[0], VS_FRAME_UNCOMPRESSED);
-        assert_eq!(u16::from_le_bytes([d[3], d[4]]), 160);
-        assert_eq!(u16::from_le_bytes([d[5], d[6]]), 120);
-        let max_size = u32::from_le_bytes([d[15], d[16], d[17], d[18]]);
+        assert_eq!(u16_at(&d, 3), 160);
+        assert_eq!(u16_at(&d, 5), 120);
+        let max_size = u32_at(&d, 15);
         assert_eq!(max_size, 160 * 120 * 2);
         assert_eq!(d[23], 2);
-        assert_eq!(u32::from_le_bytes([d[24], d[25], d[26], d[27]]), 333_333);
-        let max_bit_rate = u32::from_le_bytes([d[11], d[12], d[13], d[14]]);
+        assert_eq!(u32_at(&d, 24), 333_333);
+        let max_bit_rate = u32_at(&d, 11);
         assert_eq!(max_bit_rate as u64, 160 * 120 * 2 * 8 * 10_000_000 / 333_333);
     }
 
@@ -2373,14 +2523,14 @@ mod tests {
 
         let all = descriptors(&config_buf);
         let total: usize = all.iter().map(|d| d.len()).sum();
-        assert_eq!(u16::from_le_bytes([all[0][2], all[0][3]]) as usize, total);
+        assert_eq!(u16_at(&all[0], 2) as usize, total);
 
         assert_eq!(all[1][1], 0x0B);
         assert_eq!((all[1][4], all[1][5], all[1][6]), (0x0E, 0x03, 0x01));
 
         let vc: std::vec::Vec<_> = all[3..].iter().take_while(|d| d[1] == CS_INTERFACE).collect();
         assert_eq!(vc.len(), 4);
-        assert_eq!(u16::from_le_bytes([vc[0][3], vc[0][4]]), BCD_UVC_15);
+        assert_eq!(u16_at(&vc[0], 3), BCD_UVC_15);
         assert_eq!(vc[2][2], VC_PROCESSING_UNIT);
         assert_eq!(vc[3][2], VC_OUTPUT_TERMINAL);
         assert_eq!(vc[3][7], PROCESSING_UNIT_ID);
@@ -2446,13 +2596,124 @@ mod tests {
         assert_eq!(log[4].0, &[2, 0xC2, 0xAA, 0xBB]);
     }
 
+    #[cfg(feature = "high-speed")]
+    #[test]
+    fn high_bandwidth_payloads() {
+        let driver = TestDriver::new(crate::driver::Speed::High).reserve(0x81).reserve(0x82);
+        let mock = driver.io();
+        let mut config_buf = [0u8; 512];
+        let mut control_buf = [0u8; 64];
+        let mut state = State::new();
+        let mut builder = Builder::new(
+            driver,
+            crate::Config::new(0x1234, 0x5678),
+            &mut config_buf,
+            &mut [],
+            &mut [],
+            &mut control_buf,
+        );
+        let config = Config::new(&FORMATS, UsbDeviceSpeed::High).with_packets_per_microframe(3);
+        let mut camera = Camera::new(&mut builder, &mut state, config);
+        assert_eq!(camera.shared.catalog.default_control().max_payload_transfer_size, 3072);
+        assert_eq!(camera.endpoint.info().additional_transactions, 2);
+        mock.set_enabled(0x83, true);
+
+        // A payload per microframe, of up to three packets, each with its header.
+        let frame = [7u8; 5000];
+        embassy_futures::block_on(camera.write_frame(&frame)).unwrap();
+        let log = mock.writes(0x83);
+        assert_eq!(log.len(), 3);
+        assert_eq!(log[0].0.len(), 3072);
+        assert_eq!(&log[0].0[..2], &[2, 0x81]);
+        assert_eq!(log[1].0.len(), 2 + 5000 - 3070);
+        assert_eq!(&log[1].0[..2], &[2, 0x81]);
+        // The end of the frame, in a payload of one packet.
+        assert_eq!(log[2].0, &[2, 0x83]);
+
+        // The host collects only one and two packets of the first payloads: what it left goes on
+        // in the next, and nothing comes twice.
+        mock.set_collected(&[1, 2, 3, 1]);
+        let frame: Vec<u8, 9000> = (0..9000u32).map(|i| (i * i >> 7) as u8).collect();
+        embassy_futures::block_on(camera.write_frame(&frame)).unwrap();
+        let log = &mock.writes(0x83)[3..];
+        let mut got = std::vec::Vec::new();
+        for (i, payload) in log.iter().enumerate() {
+            let last = i == log.len() - 1;
+            assert_eq!(&payload.0[..2], &[2, if last { 0x82 } else { 0x80 }]);
+            assert!(!last || payload.0.len() <= 1024);
+            got.extend_from_slice(&payload.0[2..]);
+        }
+        assert_eq!(log[0].0.len(), 1024);
+        assert_eq!(got[..], frame[..]);
+    }
+
+    #[test]
+    fn clock_stamps_every_packet() {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        static TICKS: AtomicU32 = AtomicU32::new(0x100);
+        fn now() -> u32 {
+            TICKS.fetch_add(1, Ordering::Relaxed)
+        }
+
+        let driver = TestDriver::default().reserve(0x81).reserve(0x82);
+        let mock = driver.io();
+        let mut config_buf = [0u8; 512];
+        let mut control_buf = [0u8; 64];
+        let mut state = State::new();
+        let mut builder = Builder::new(
+            driver,
+            crate::Config::new(0x1234, 0x5678),
+            &mut config_buf,
+            &mut [],
+            &mut [],
+            &mut control_buf,
+        );
+        let mut config = Config::new(&FORMATS, UsbDeviceSpeed::Full).with_clock(1_000_000, now);
+        config.max_packet_size = 16;
+        let mut camera = Camera::new(&mut builder, &mut state, config);
+        assert_eq!(camera.shared.catalog.default_control().clock_frequency, 1_000_000);
+        mock.set_enabled(0x83, true);
+
+        // Without the frame number, the host can't use an SCR: none is sent.
+        embassy_futures::block_on(camera.write_frame(&[1])).unwrap();
+        // With it, every packet has its own, the frame number in 11 bits.
+        mock.set_frame_number(Some(0x0FFF));
+        let ts = PayloadTimestamp {
+            pts: 0x1122_3344,
+            scr_stc: None,
+        };
+        embassy_futures::block_on(camera.write_frame_with_timestamp(&[1, 2, 3, 4, 5], ts)).unwrap();
+        embassy_futures::block_on(camera.write_frame(&[6])).unwrap();
+        // A given SCR is sent as is.
+        let ts = PayloadTimestamp {
+            pts: 7,
+            scr_stc: Some((0xAABB_CCDD, 0xF802)),
+        };
+        embassy_futures::block_on(camera.write_frame_with_timestamp(&[8], ts)).unwrap();
+
+        let log = mock.writes(0x83);
+        assert_eq!(log[0].0, &[2, 0x83, 1]);
+        assert_eq!(
+            log[1].0,
+            &[
+                12, 0x8C, 0x44, 0x33, 0x22, 0x11, 0x00, 0x01, 0, 0, 0xFF, 0x07, 1, 2, 3, 4
+            ]
+        );
+        assert_eq!(
+            log[2].0,
+            &[12, 0x8E, 0x44, 0x33, 0x22, 0x11, 0x01, 0x01, 0, 0, 0xFF, 0x07, 5]
+        );
+        assert_eq!(log[3].0, &[8, 0x8B, 0x02, 0x01, 0, 0, 0xFF, 0x07, 6]);
+        assert_eq!(log[4].0, &[12, 0x8E, 7, 0, 0, 0, 0xDD, 0xCC, 0xBB, 0xAA, 0x02, 0x00, 8]);
+    }
+
     #[test]
     fn host_negotiation_and_vc_controls_and_still() {
         const STILL_SIZES: [StillFrame; 1] = [StillFrame::new(640, 480)];
         const STILL_COMP: [u8; 2] = [1, 4];
         let catalog = Catalog {
             formats: &FORMATS,
-            max_packet_size: 1023,
+            max_payload_size: 1023,
             transport: StreamTransport::Isochronous,
             processing_controls: ProcessingControls {
                 brightness: Some(ControlRange::new(-64, 64, 1, 10)),
@@ -2462,7 +2723,9 @@ mod tests {
                 exposure_time_abs: Some(ControlRange::new(10, 1000, 1, 100)),
                 ..CameraControls::none()
             },
+            extension_unit: None,
             still: Some(StillConfig::new(&STILL_SIZES, &STILL_COMP)),
+            clock_frequency: CLOCK_FREQUENCY_HZ,
         };
         let shared = Shared {
             catalog,
@@ -2475,6 +2738,8 @@ mod tests {
                 streaming: false,
                 controls: ControlValues::from_config(&catalog.processing_controls, &catalog.camera_controls),
                 controls_changed: false,
+                extension_values: [0; MAX_EXTENSION_CONTROLS],
+                extension_changed: 0,
                 vc_error_code: ERR_NO_ERROR,
             })),
             changed: Signal::new(),
@@ -2571,6 +2836,151 @@ mod tests {
             Some(OutResponse::Accepted)
         ));
         assert!(shared.get().still_trigger_pending);
+    }
+
+    const XU_GUID: [u8; 16] = [
+        0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+    ];
+    const XU_CONTROLS: [ExtensionControl; 3] = [
+        ExtensionControl::new(4, ControlRange::new(1000, 50_000, 1, 24_000)),
+        ExtensionControl::new(1, ControlRange::new(0, 51, 1, 0)),
+        ExtensionControl::read_only(1, ControlRange::new(0, 51, 1, 0)),
+    ];
+
+    #[test]
+    fn extension_unit_descriptor_after_processing_unit() {
+        let driver = TestDriver::default().reserve(0x81);
+        let mut config_buf = [0u8; 512];
+        let mut control_buf = [0u8; 64];
+        let mut state = State::new();
+        let cfg = Config::new(&FORMATS, UsbDeviceSpeed::Full)
+            .with_processing_controls(ProcessingControls {
+                brightness: Some(ControlRange::new(-64, 64, 1, 0)),
+                ..ProcessingControls::none()
+            })
+            .with_extension_unit(ExtensionUnit::new(XU_GUID, &XU_CONTROLS));
+        {
+            let mut builder = Builder::new(
+                driver,
+                crate::Config::new(0x1234, 0x5678),
+                &mut config_buf,
+                &mut [],
+                &mut [],
+                &mut control_buf,
+            );
+            let camera = Camera::new(&mut builder, &mut state, cfg);
+            assert_eq!(camera.extension_value(1), Some(24_000));
+            assert_eq!(camera.extension_value(4), None);
+            camera.set_extension_value(3, 30);
+            assert_eq!(camera.extension_value(3), Some(30));
+            assert_eq!(camera.take_extension_changed(), 0);
+            let _ = builder.build();
+        }
+
+        let all = descriptors(&config_buf);
+        let vc: std::vec::Vec<_> = all[3..].iter().take_while(|d| d[1] == CS_INTERFACE).collect();
+        assert_eq!(vc.len(), 5);
+        assert_eq!(u16_at(&vc[0], 5) as usize, vc.iter().map(|d| d.len()).sum::<usize>());
+        let xu = vc[3];
+        assert_eq!((xu[0], xu[2], xu[3]), (33, VC_EXTENSION_UNIT, 3));
+        assert_eq!(&xu[4..20], &XU_GUID);
+        // bNumControls, bNrInPins, baSourceID, bControlSize, bmControls, iExtension.
+        assert_eq!(
+            &xu[20..33],
+            &[3, 1, PROCESSING_UNIT_ID, 8, 0b111, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!((vc[4][2], vc[4][3], vc[4][7]), (VC_OUTPUT_TERMINAL, 4, 3));
+        let vs0 = &all[3 + vc.len()..];
+        // bTerminalLink of the VideoStreaming input header.
+        assert_eq!(vs0[1][8], 4);
+    }
+
+    #[test]
+    fn extension_unit_requests() {
+        let unit = ExtensionUnit::new(XU_GUID, &XU_CONTROLS);
+        let catalog = Catalog {
+            extension_unit: Some(unit),
+            ..CATALOG
+        };
+        // No Processing Unit: the Extension Unit takes its ID.
+        assert_eq!(catalog.extension_unit_id(), Some(2));
+        assert_eq!((catalog.output_source_id(), catalog.output_terminal_id()), (2, 3));
+        let shared = Shared {
+            catalog,
+            inner: CriticalSectionMutex::new(Cell::new(Inner {
+                probe: catalog.default_control(),
+                commit: catalog.default_control(),
+                still_probe: catalog.default_still_control(),
+                still_commit: catalog.default_still_control(),
+                still_trigger_pending: false,
+                streaming: false,
+                controls: ControlValues::default(),
+                controls_changed: false,
+                extension_values: unit.defaults(),
+                extension_changed: 0,
+                vc_error_code: ERR_NO_ERROR,
+            })),
+            changed: Signal::new(),
+        };
+        let mut control = Control {
+            shared: &shared,
+            video_control: InterfaceNumber(0),
+            video_streaming: InterfaceNumber(1),
+        };
+        use crate::driver::Direction;
+        let req = |direction, request, selector: u8, length| Request {
+            direction,
+            request_type: RequestType::Class,
+            recipient: Recipient::Interface,
+            request,
+            value: (selector as u16) << 8,
+            index: 2 << 8,
+            length,
+        };
+        let mut buf = [0u8; 64];
+        let mut get = |control: &mut Control, request, selector, length| -> Option<std::vec::Vec<u8>> {
+            match control.control_in(req(Direction::In, request, selector, length), &mut buf) {
+                Some(InResponse::Accepted(b)) => Some(b.to_vec()),
+                _ => None,
+            }
+        };
+        assert_eq!(get(&mut control, GET_LEN, 1, 2), Some(std::vec![4, 0]));
+        assert_eq!(get(&mut control, GET_LEN, 2, 2), Some(std::vec![1, 0]));
+        assert_eq!(get(&mut control, GET_INFO, 1, 1), Some(std::vec![0b11]));
+        assert_eq!(get(&mut control, GET_INFO, 3, 1), Some(std::vec![0b1001]));
+        assert_eq!(get(&mut control, GET_CUR, 1, 4), Some(24_000u32.to_le_bytes().to_vec()));
+        assert_eq!(get(&mut control, GET_MAX, 1, 4), Some(50_000u32.to_le_bytes().to_vec()));
+        assert_eq!(get(&mut control, GET_MAX, 2, 1), Some(std::vec![51]));
+        assert_eq!(get(&mut control, GET_CUR, 4, 1), None);
+
+        let set = |control: &mut Control, selector, data: &[u8]| {
+            matches!(
+                control.control_out(req(Direction::Out, SET_CUR, selector, data.len() as u16), data),
+                Some(OutResponse::Accepted)
+            )
+        };
+        assert!(set(&mut control, 1, &8000u32.to_le_bytes()));
+        assert!(set(&mut control, 2, &[30]));
+        assert_eq!(shared.get().extension_values[..3], [8000, 30, 0]);
+        assert_eq!(shared.get().extension_changed, 0b011);
+        // Out of range, the wrong length, read-only, no such control.
+        assert!(!set(&mut control, 1, &60_000u32.to_le_bytes()));
+        assert_eq!(shared.get().vc_error_code, ERR_OUT_OF_RANGE);
+        assert!(!set(&mut control, 2, &[30, 0]));
+        assert!(!set(&mut control, 3, &[30]));
+        assert_eq!(shared.get().vc_error_code, ERR_INVALID_REQUEST);
+        assert!(!set(&mut control, 4, &[1]));
+        assert_eq!(shared.get().vc_error_code, ERR_INVALID_CONTROL);
+
+        // A reset: the host's controls go back to their defaults, and count as changed; the
+        // camera's stay.
+        shared.update(|inner| {
+            inner.extension_changed = 0;
+            inner.extension_values[2] = 33;
+        });
+        control.reset();
+        assert_eq!(shared.get().extension_values[..3], [24_000, 0, 33]);
+        assert_eq!(shared.get().extension_changed, 0b011);
     }
 
     #[test]

@@ -74,6 +74,10 @@ impl Endpoint for TestEndpoint {
         self.io.is_enabled(self.info.addr)
     }
 
+    fn frame_number(&self) -> Option<u16> {
+        self.io.0.frame_number.get()
+    }
+
     async fn set_stalled(&mut self, stalled: bool) {
         self.stalled.set(stalled);
         self.io.stall(self.info.addr, stalled);
@@ -85,12 +89,43 @@ impl Endpoint for TestEndpoint {
 }
 
 impl EndpointIn for TestEndpoint {
+    type Writer<'r>
+        = crate::driver::EndpointRequestWriter<'r, Self>
+    where
+        Self: 'r;
+
+    fn into_writer<'r>(self, ring: &'r mut [u8]) -> Self::Writer<'r>
+    where
+        Self: 'r,
+    {
+        crate::driver::EndpointRequestWriter::new(self, ring)
+    }
+
     async fn write_transfer(&mut self, buf: &[u8], needs_zlp: bool) -> Result<(), EndpointError> {
         Ok(self.io.write(self.info.addr, buf, needs_zlp)?)
+    }
+
+    async fn write_isochronous(&mut self, buf: &[u8]) -> Result<usize, EndpointError> {
+        let packets = self.io.0.collected.borrow_mut().pop_front().unwrap_or(usize::MAX);
+        let len = packets.saturating_mul(self.info.max_packet_size.into()).min(buf.len());
+        self.io.write(self.info.addr, &buf[..len], false)?;
+        Ok(len)
     }
 }
 
 impl EndpointOut for TestEndpoint {
+    type Reader<'r>
+        = crate::driver::EndpointRequestReader<'r, Self>
+    where
+        Self: 'r;
+
+    fn into_reader<'r>(self, ring: &'r mut [u8], max_len: usize) -> Self::Reader<'r>
+    where
+        Self: 'r,
+    {
+        crate::driver::EndpointRequestReader::new(self, ring, max_len)
+    }
+
     async fn read_transfer(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError> {
         self.io.read(self.info.addr, buf)
     }
@@ -304,6 +339,9 @@ struct TestIoInner {
     stalls: RefCell<Vec<(EndpointAddress, bool)>>,
     disabled: RefCell<Vec<EndpointAddress>>,
     enable_wakers: RefCell<Vec<Waker>>,
+    frame_number: Cell<Option<u16>>,
+    /// How many packets the host collects of each of the next isochronous writes, then all.
+    collected: RefCell<VecDeque<usize>>,
 }
 
 impl TestIo {
@@ -336,6 +374,16 @@ impl TestIo {
     /// Data of the IN transfers written to `addr`.
     pub fn data(&self, addr: u8) -> Vec<Vec<u8>> {
         self.writes(addr).into_iter().map(|(data, _)| data).collect()
+    }
+
+    /// Have the host collect only so many packets of each of the next isochronous writes.
+    pub fn set_collected(&self, packets: &[usize]) {
+        self.0.collected.borrow_mut().extend(packets);
+    }
+
+    /// The frame number that the endpoints report.
+    pub fn set_frame_number(&self, frame_number: Option<u16>) {
+        self.0.frame_number.set(frame_number);
     }
 
     /// Endpoints start enabled.

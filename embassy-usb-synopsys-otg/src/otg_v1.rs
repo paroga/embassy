@@ -405,6 +405,12 @@ impl Otg {
         core::assert!(n < 16usize);
         unsafe { Reg::from_ptr(self.ptr.add(0x0910usize + n * 32usize) as _) }
     }
+    #[doc = "Device IN endpoint DMA address register"]
+    #[inline(always)]
+    pub const fn diepdma(self, n: usize) -> Reg<u32, RW> {
+        core::assert!(n < 16usize);
+        unsafe { Reg::from_ptr(self.ptr.add(0x0914usize + n * 32usize) as _) }
+    }
     #[doc = "Device IN endpoint transmit FIFO status register"]
     #[inline(always)]
     pub const fn dtxfsts(self, n: usize) -> Reg<regs::Dtxfsts, R> {
@@ -429,7 +435,7 @@ impl Otg {
         core::assert!(n < 16usize);
         unsafe { Reg::from_ptr(self.ptr.add(0x0b10usize + n * 32usize) as _) }
     }
-    #[doc = "Device OUT/IN endpoint DMA address register"]
+    #[doc = "Device OUT endpoint DMA address register"]
     #[inline(always)]
     pub const fn doepdma(self, n: usize) -> Reg<u32, RW> {
         core::assert!(n < 16usize);
@@ -4188,13 +4194,13 @@ pub mod regs {
         #[doc = "Frame list length (x+3 pow 2)"]
         #[inline(always)]
         pub fn frlistlen(&self) -> FrameListLen {
-            let val = (self.0 << 24) & 0x2;
+            let val = (self.0 >> 24) & 0x3;
             (val as u8).into()
         }
         #[doc = "Frame list length (x+3 pow 2)"]
         #[inline(always)]
         pub fn set_frlistlen(&mut self, val: FrameListLen) {
-            self.0 = (self.0 & !(0x2 << 24)) | ((val as u32) & 0x2) << 24
+            self.0 = (self.0 & !(0x3 << 24)) | ((val as u32) & 0x3) << 24
         }
     }
     impl Default for Hcfg {
@@ -4470,7 +4476,7 @@ pub mod regs {
         #[doc = "Schedule info for isochronuous & interrupt pipes (xfrsiz[7:0])"]
         #[inline(always)]
         pub fn set_schedinfo(&mut self, val: u8) {
-            self.0 = (self.0 & !(0xFF << 8)) | ((val as u32) << 8)
+            self.0 = (self.0 & !0xFF) | (val as u32)
         }
         #[doc = "Packet count"]
         #[inline(always)]

@@ -8,13 +8,34 @@
 //!   packet payload land in memory in 32-bit words. Good for DMA-ing Bayer
 //!   straight to CV/NN workloads, or for dumping ancillary data (embedded
 //!   lines, CSI headers).
-//! - **Pipe1** — the main pipe. ISP passthrough, optional Bayer demosaic,
-//!   optional crop, optional downsize, and a pixel packer with full format
-//!   support including multi-planar YUV.
+//! - **Pipe1** — the main pipe. An ISP, crop, downsize, and a pixel packer
+//!   with full format support including multi-planar YUV.
 //! - **Pipe2** — ancillary pipe, sharing Pipe1's ISP front end. Supports
 //!   crop + downsize and coplanar output formats only (single memory plane);
 //!   typical use is a low-resolution preview running alongside a Pipe1 full
 //!   frame.
+//!
+//! The ISP and the blocks after it, in the order the pixels go through them. All are off unless
+//! set up:
+//!
+//! | Block | Set up with | Pipe2 |
+//! |---|---|---|
+//! | Removal of lines | [`Pipe1Config::line_removal`] | shared |
+//! | Bad pixel removal | [`Pipe1::set_bad_pixel_removal`] | shared |
+//! | Input decimation | [`Pipe1Config::input_decimation`] | shared |
+//! | Black level | [`Pipe1::set_black_level`] | shared |
+//! | Exposure and white balance | [`Pipe1::set_exposure`] | shared |
+//! | Demosaicing | [`Pipe1Config::demosaic`], [`Pipe1::set_demosaic_filters`] | shared |
+//! | Colour matrix | [`Pipe1::set_color_matrix`] | shared |
+//! | Contrast | [`Pipe1::set_contrast`] | shared |
+//! | Crop, decimation, downsize | [`Pipe1Config`] | [`Pipe2Config`] |
+//! | Regions of interest | [`Pipe1::set_regions`] | [`Pipe2::set_regions`] |
+//! | Gamma | [`Pipe1::set_gamma_enable`] | [`Pipe2::set_gamma_enable`] |
+//! | RGB to YUV | [`Pipe1::set_yuv_conversion`] | none |
+//!
+//! [`Pipe1::set_statistics`] measures the frame before the black level or after the demosaicing.
+//! The setters can be called while streaming: they apply from the next frame, unless they say
+//! otherwise.
 //!
 //! The three pipes run concurrently. [`Dcmipp::new`] enables the peripheral
 //! clock and NVIC line once; [`Dcmipp::split`] hands out the three pipe
@@ -26,6 +47,7 @@
 use core::future::poll_fn;
 use core::marker::PhantomData;
 use core::mem::DropGuard;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::task::Poll;
 
 use embassy_hal_internal::PeripheralType;
@@ -51,7 +73,15 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
             });
             PIPE0_STATE.waker.wake();
         }
-        if sr.framef(1) || sr.ovrf(1) {
+        if P1_STREAM.on.load(Ordering::Relaxed) {
+            let sr = r.p1sr().read();
+            let flags = sr.0 & 0x87;
+            if flags != 0 {
+                r.p1fcr().write_value(crate::pac::dcmipp::regs::Fcr(flags));
+                P1_STREAM.note(sr);
+                PIPE1_STATE.waker.wake();
+            }
+        } else if sr.framef(1) || sr.ovrf(1) {
             r.p1ier().modify(|w| {
                 w.set_frameie(false);
                 w.set_ovrie(false);
@@ -83,6 +113,60 @@ impl State {
 static PIPE0_STATE: State = State::new();
 static PIPE1_STATE: State = State::new();
 static PIPE2_STATE: State = State::new();
+static P1_STREAM: Stream = Stream::new();
+
+/// The events of a stream of [`Pipe1::start_streaming`], noted by the interrupt handler.
+struct Stream {
+    on: AtomicBool,
+    frame: AtomicU32,
+    /// Line events of the frame, then the `DONE` and `OVERRUN` flags.
+    events: AtomicU32,
+}
+
+const DONE: u32 = 1 << 30;
+const OVERRUN: u32 = 1 << 31;
+
+impl Stream {
+    const fn new() -> Self {
+        Self {
+            on: AtomicBool::new(false),
+            frame: AtomicU32::new(0),
+            events: AtomicU32::new(0),
+        }
+    }
+
+    /// Note the flags of `sr`. With more than one, they happened in the order of the frame:
+    /// its start, line events, the end with a line event, and the overrun anywhere.
+    fn note(&self, sr: crate::pac::dcmipp::regs::Sr) {
+        // With the start of a frame, an end is that of the frame before, with its last line event:
+        // the interrupt was late by the sensor's vertical blanking. That frame is past now.
+        let end = sr.framef() && !sr.vsyncf();
+        if sr.vsyncf() {
+            self.events.store(0, Ordering::Relaxed);
+            self.frame.fetch_add(1, Ordering::Release);
+        }
+        // Only this handler writes: the count stays far below the flags.
+        if sr.linef() && (end || !sr.framef()) {
+            self.events.fetch_add(1, Ordering::Release);
+        }
+        let flags = if end { DONE } else { 0 } | if sr.ovrf() { OVERRUN } else { 0 };
+        if flags != 0 {
+            self.events.fetch_or(flags, Ordering::Release);
+        }
+    }
+
+    fn position(&self) -> StreamPosition {
+        critical_section::with(|_| {
+            let e = self.events.load(Ordering::Acquire);
+            StreamPosition {
+                frame: self.frame.load(Ordering::Acquire),
+                events: e & !(DONE | OVERRUN),
+                done: e & DONE != 0,
+                overrun: e & OVERRUN != 0,
+            }
+        })
+    }
+}
 
 /// DCMIPP error.
 #[derive(Debug, Eq, PartialEq, Copy, Clone)]
@@ -195,6 +279,132 @@ pub struct DownsizeConfig {
     pub output: (u16, u16),
 }
 
+/// How many of the pixels or lines a decimation keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+#[repr(u8)]
+pub enum Decimate {
+    /// All.
+    All = 0,
+    /// One in 2.
+    By2 = 1,
+    /// One in 4.
+    By4 = 2,
+    /// One in 8.
+    By8 = 3,
+}
+
+/// Decimation: drops pixels and lines, where the downsize averages them. Use it for what the
+/// downsize can't do alone: more than 8 times smaller, or an input wider than the 2688 pixels
+/// that the demosaicing takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct DecimationConfig {
+    /// The pixels of a line to keep.
+    pub horizontal: Decimate,
+    /// The lines to keep.
+    pub vertical: Decimate,
+}
+
+/// Lines to remove from the frame before any processing: statistics that a sensor puts above
+/// and below the picture, which would disturb the demosaicing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct LineRemoval {
+    /// Lines to remove at the top, 0 to 7.
+    pub first: u8,
+    /// Lines to keep after those, 1 to 4094, or `None` for all the others.
+    pub keep: Option<u16>,
+}
+
+/// The line width of the rectangles of [`Pipe1::set_regions`] and [`Pipe2::set_regions`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+#[repr(u8)]
+pub enum LineWidth {
+    /// 1 pixel.
+    Px1 = 0,
+    /// 2 pixels.
+    Px2 = 1,
+    /// 4 pixels.
+    Px4 = 2,
+    /// 8 pixels.
+    Px8 = 3,
+}
+
+/// A region of interest, see [`Pipe1::set_regions`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct Region {
+    /// The top left pixel of the outline, `(x, y)`. What's within the lines starts a line width
+    /// further.
+    pub origin: (u16, u16),
+    /// The size of what's within the lines, `(width, height)`.
+    pub size: (u16, u16),
+    /// The colour of the lines, `[R, G, B]`. The hardware has the 2 most significant bits of each:
+    /// 0, 85, 170 or 255.
+    pub color: [u8; 3],
+}
+
+/// Set up the ROIs of a pipe, whose registers are `ri` and `common`.
+fn set_regions(
+    ri: impl Fn(usize) -> crate::pac::dcmipp::Roi,
+    common: crate::pac::common::Reg<crate::pac::dcmipp::regs::Cmricr, crate::pac::common::RW>,
+    regions: &[Region],
+    width: LineWidth,
+) {
+    assert!(regions.len() <= 8);
+    for (n, region) in regions.iter().enumerate() {
+        ri(n).cr1().write(|w| {
+            w.set_hstart(region.origin.0 & 0x0FFF);
+            w.set_vstart(region.origin.1 & 0x0FFF);
+            w.set_clr(region.color[0] >> 6);
+            w.set_clg(region.color[1] >> 6);
+            w.set_clb(region.color[2] >> 6);
+        });
+        ri(n).cr2().write(|w| {
+            w.set_hsize(region.size.0 & 0x0FFF);
+            w.set_vsize(region.size.1 & 0x0FFF);
+        });
+    }
+    common.write(|w| {
+        w.set_roilsz(crate::pac::dcmipp::vals::Roilsz::from_bits(width as u8));
+        for n in 0..regions.len() {
+            w.set_roien(n, true);
+        }
+    });
+}
+
+/// The register of a decimation.
+fn decimation_reg(d: Option<DecimationConfig>) -> crate::pac::dcmipp::regs::Dccr {
+    let mut w = crate::pac::dcmipp::regs::Dccr::default();
+    if let Some(d) = d {
+        w.set_enable(true);
+        w.set_hdec(crate::pac::dcmipp::vals::Dec::from_bits(d.horizontal as u8));
+        w.set_vdec(crate::pac::dcmipp::vals::Dec::from_bits(d.vertical as u8));
+    }
+    w
+}
+
+/// The lines that a pipe writes, if the crop or the downsize sets their number: the decimation is
+/// between the two.
+fn frame_lines(
+    crop: crate::pac::dcmipp::regs::Crszr,
+    decimation: crate::pac::dcmipp::regs::Dccr,
+    downsize: crate::pac::dcmipp::regs::Dscr,
+    size: crate::pac::dcmipp::regs::Dsszr,
+) -> Option<u16> {
+    if downsize.enable() {
+        return Some(size.vsize());
+    }
+    let by = if decimation.enable() {
+        1 << decimation.vdec().to_bits()
+    } else {
+        1
+    };
+    crop.enable().then(|| crop.vsize().div_ceil(by))
+}
+
 /// Per-channel multiplicative gain applied through the Pipe1 colour-
 /// conversion matrix as a diagonal. `1.0` is pass-through. The hardware
 /// encodes each coefficient as 11-bit signed two's complement with a
@@ -217,19 +427,18 @@ impl ChannelGains {
     pub const IDENTITY: Self = Self { r: 1.0, g: 1.0, b: 1.0 };
 }
 
-/// 3×3 colour-conversion matrix with per-row offsets, programmed into
-/// the DCMIPP Pipe1 ISP via [`Pipe1::set_color_matrix`].
+/// 3×3 colour-conversion matrix with per-row offsets, for [`Pipe1::set_color_matrix`] and
+/// [`Pipe1::set_yuv_conversion`].
 ///
-/// Hardware applies `out = M · in + offset`, optionally clamped to
-/// 8-bit unsigned. Coefficients are encoded as 11-bit signed Q2.8
-/// (effective range `-4.0 ..= +3.996`, identity coefficient `1.0`);
-/// offsets are 10-bit signed integers (range `-512 ..= 511`) added to
-/// the matrix product before the optional clamp.
+/// Hardware applies `out = M · in + offset`, clamped to [`clamp`](Self::clamp). Coefficients are
+/// encoded as 11-bit signed Q2.8 (effective range `-4.0 ..= +3.996`, identity coefficient `1.0`);
+/// offsets are 10-bit signed integers (range `-512 ..= 511`) added to the matrix product.
 ///
-/// Typical use: write a colour-correction matrix derived from sensor
-/// characterisation against a Macbeth chart, plus zero offsets, plus
-/// `clamp = true` for 8-bit display output. For pass-through use
-/// [`ColorMatrix::IDENTITY`].
+/// The rows are the outputs and the columns the inputs, both in the order R, G, B. YUV is in that
+/// of the hardware: V (Cr), Y, U (Cb).
+///
+/// Typical use: write a colour-correction matrix derived from sensor characterisation against a
+/// Macbeth chart, plus zero offsets. For pass-through use [`ColorMatrix::IDENTITY`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct ColorMatrix {
@@ -240,23 +449,243 @@ pub struct ColorMatrix {
     /// Per-row offsets in 8-bit-output units, i.e. an offset of `+16.0`
     /// shifts the corresponding output channel up by 16/255.
     pub offsets: [f32; 3],
-    /// Clamp the output to `[0, 255]`. Recommended `true` for 8-bit
-    /// display / capture pipelines. Applies to the hardware's unsigned
-    /// 8-bit output mode (`P1CCCR.TYPE = 0`); the signed-output mode is
-    /// not exposed by this struct.
-    pub clamp: bool,
+    /// The range to clamp the output to.
+    pub clamp: Clamp,
+}
+
+/// The output range of a [`ColorMatrix`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum Clamp {
+    /// `[0, 255]`.
+    Full,
+    /// `[16, 235]`: limited range RGB.
+    Rgb,
+    /// `[16, 235]` for Y, the second row, and `[16, 240]` for V and U, the others: limited range
+    /// YUV.
+    Yuv,
 }
 
 impl ColorMatrix {
-    /// Identity matrix with zero offsets and clamping enabled. Passing
+    /// Identity matrix with zero offsets, clamped to `[0, 255]`. Passing
     /// this to [`Pipe1::set_color_matrix`] should produce a frame
     /// pixel-identical to "no CCM applied" — a useful sanity check
     /// that the encoding into the hardware Q-format is correct.
     pub const IDENTITY: Self = Self {
         coeffs: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
         offsets: [0.0, 0.0, 0.0],
-        clamp: true,
+        clamp: Clamp::Full,
     };
+
+    /// RGB to BT.601 YUV, Y in `[16, 235]` and U, V in `[16, 240]`: the default of most video
+    /// decoders.
+    pub const RGB_TO_YUV601: Self = Self::rgb_to_yuv(BT601, LIMITED);
+
+    /// RGB to BT.601 YUV in `[0, 255]`: what JPEG files hold.
+    pub const RGB_TO_YUV601_FULL: Self = Self::rgb_to_yuv(BT601, FULL);
+
+    /// RGB to BT.709 YUV, Y in `[16, 235]` and U, V in `[16, 240]`.
+    pub const RGB_TO_YUV709: Self = Self::rgb_to_yuv(BT709, LIMITED);
+
+    /// RGB to BT.709 YUV in `[0, 255]`.
+    pub const RGB_TO_YUV709_FULL: Self = Self::rgb_to_yuv(BT709, FULL);
+
+    /// The inverse of [`RGB_TO_YUV601`](Self::RGB_TO_YUV601): [`Pipe1::set_color_matrix`] makes
+    /// RGB of what a YUV sensor sends with it, which the blocks after it work on.
+    pub const YUV601_TO_RGB: Self = Self::yuv_to_rgb(BT601, LIMITED);
+
+    /// The inverse of [`RGB_TO_YUV601_FULL`](Self::RGB_TO_YUV601_FULL).
+    pub const YUV601_FULL_TO_RGB: Self = Self::yuv_to_rgb(BT601, FULL);
+
+    /// The inverse of [`RGB_TO_YUV709`](Self::RGB_TO_YUV709).
+    pub const YUV709_TO_RGB: Self = Self::yuv_to_rgb(BT709, LIMITED);
+
+    /// The inverse of [`RGB_TO_YUV709_FULL`](Self::RGB_TO_YUV709_FULL).
+    pub const YUV709_FULL_TO_RGB: Self = Self::yuv_to_rgb(BT709, FULL);
+
+    /// RGB to YUV with the luma weights `k` of R, G and B.
+    const fn rgb_to_yuv(k: [f32; 3], range: YuvRange) -> Self {
+        let [kr, kg, kb] = k;
+        let y = range.y;
+        let (v, u) = (range.c / (2.0 * (1.0 - kr)), range.c / (2.0 * (1.0 - kb)));
+        Self {
+            coeffs: [
+                [v * (1.0 - kr), -v * kg, -v * kb],
+                [y * kr, y * kg, y * kb],
+                [-u * kr, -u * kg, u * (1.0 - kb)],
+            ],
+            offsets: [128.0, range.y0, 128.0],
+            clamp: range.clamp,
+        }
+    }
+
+    /// YUV to RGB with the luma weights `k` of R, G and B.
+    const fn yuv_to_rgb(k: [f32; 3], range: YuvRange) -> Self {
+        let [kr, kg, kb] = k;
+        let y = 1.0 / range.y;
+        let (v, u) = (2.0 * (1.0 - kr) / range.c, 2.0 * (1.0 - kb) / range.c);
+        let (gv, gu) = (-v * kr / kg, -u * kb / kg);
+        let y0 = -y * range.y0;
+        Self {
+            coeffs: [[v, y, 0.0], [gv, y, gu], [0.0, y, u]],
+            offsets: [y0 - 128.0 * v, y0 - 128.0 * (gv + gu), y0 - 128.0 * u],
+            clamp: Clamp::Full,
+        }
+    }
+}
+
+/// The luma weights of R, G and B in ITU-R BT.601.
+const BT601: [f32; 3] = [0.299, 0.587, 0.114];
+/// The luma weights of R, G and B in ITU-R BT.709.
+const BT709: [f32; 3] = [0.2126, 0.7152, 0.0722];
+
+/// The range of YUV.
+struct YuvRange {
+    /// The span of Y, relative to that of RGB.
+    y: f32,
+    /// The span of U and V.
+    c: f32,
+    /// Black.
+    y0: f32,
+    clamp: Clamp,
+}
+
+const FULL: YuvRange = YuvRange {
+    y: 1.0,
+    c: 1.0,
+    y0: 0.0,
+    clamp: Clamp::Full,
+};
+const LIMITED: YuvRange = YuvRange {
+    y: 219.0 / 255.0,
+    c: 224.0 / 255.0,
+    y0: 16.0,
+    clamp: Clamp::Yuv,
+};
+
+/// A gain of R, G and B for [`Pipe1::set_exposure`]: 1.0 keeps a component as it is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct RgbGains {
+    /// Red gain.
+    pub r: f32,
+    /// Green gain.
+    pub g: f32,
+    /// Blue gain.
+    pub b: f32,
+}
+
+impl RgbGains {
+    /// All gains 1.0.
+    pub const UNITY: Self = Self { r: 1.0, g: 1.0, b: 1.0 };
+}
+
+/// A black level for [`Pipe1::set_black_level`]: subtracted from R, G and B, in units of the
+/// 8 most significant bits of the sensor's components (a level of 64 out of 1023 in a 10-bit
+/// raw Bayer is 16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct BlackLevel {
+    /// Red.
+    pub r: u8,
+    /// Green.
+    pub g: u8,
+    /// Blue.
+    pub b: u8,
+}
+
+/// Strengths of the demosaicing filters for [`Pipe1::set_demosaic_filters`], each 0 (off, a
+/// plain linear interpolation) to 7 (the strongest). The filters sharpen edges and lines but
+/// can bleed colour. RM0486 suggests 6, 4, 4, 2 as a compromise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct DemosaicFilters {
+    /// Edge detection.
+    pub edge: u8,
+    /// Horizontal line detection.
+    pub line_h: u8,
+    /// Vertical line detection.
+    pub line_v: u8,
+    /// Lone pixel (peak) detection.
+    pub peak: u8,
+}
+
+/// What a statistics accumulator of Pipe1 samples, see [`Pipe1::set_statistics`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum StatSource {
+    /// Red, before the black level, the exposure and the demosaicing. In raw Bayer the red
+    /// components only.
+    PreRed,
+    /// Green, before processing.
+    PreGreen,
+    /// Blue, before processing.
+    PreBlue,
+    /// Luma, `R / 4 + G / 2 + B / 4`, before processing. In raw Bayer every component.
+    PreLuma,
+    /// Red, after the demosaicing.
+    PostRed,
+    /// Green, after the demosaicing.
+    PostGreen,
+    /// Blue, after the demosaicing.
+    PostBlue,
+    /// Luma, `R / 4 + G / 2 + B / 4`, after the demosaicing.
+    PostLuma,
+}
+
+/// Components that an average leaves out, see [`StatMode::Average`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum StatRange {
+    /// None.
+    All,
+    /// Those below 16 or from 240.
+    Within16,
+    /// Those below 32 or from 224.
+    Within32,
+    /// Those below 64 or from 192.
+    Within64,
+}
+
+/// A group of three thresholds, see [`StatMode::Bins`]. Accumulator 0 counts the components
+/// past the first threshold, 1 past the second and 2 past the third.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum StatBins {
+    /// Below 4, 8 and 16.
+    Low,
+    /// Below 32, 64 and 128.
+    LowMid,
+    /// From 128, 192 and 224.
+    HighMid,
+    /// From 240, 248 and 252.
+    High,
+}
+
+/// What a statistics accumulator of Pipe1 sums over a frame, see [`Pipe1::set_statistics`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum StatMode {
+    /// The 8-bit components, in the range: the result is their sum / 256.
+    Average(StatRange),
+    /// The number of components past the threshold of the accumulator in the group: the result
+    /// is that number.
+    Bins(StatBins),
+}
+
+/// Where a frame streamed by [`Pipe1::start_streaming`] is: frames start at their first
+/// line, and line events come every so many lines, and at the end of the frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct StreamPosition {
+    /// Frames started since the stream started: the first is 1.
+    pub frame: u32,
+    /// Line events of that frame.
+    pub events: u32,
+    /// The frame is complete.
+    pub done: bool,
+    /// The frame overran: the pipe dropped pixels.
+    pub overrun: bool,
 }
 
 /// Round half away from zero. `f32::round` isn't in `core` and a libm
@@ -327,12 +756,19 @@ pub struct Pipe1Config {
     pub pitch_bytes: u16,
     /// Swap R/B components (or U/V for YUV). Useful e.g. to flip NV21 ↔ NV12.
     pub swap_rb: bool,
+    /// Lines to remove from the frame, before any processing.
+    pub line_removal: Option<LineRemoval>,
+    /// Decimation of the input, before the demosaicing, which takes at most 2688 pixels per line.
+    /// Of raw Bayer it keeps pairs of pixels and of lines, so the pattern stays.
+    pub input_decimation: Option<DecimationConfig>,
     /// Demosaic configuration. `None` bypasses the demosaic block (input must
     /// already be RGB/YUV). `Some(pattern)` enables it for the given Bayer
     /// layout — required when the sensor feeds 8/10/12/14-bit raw Bayer.
     pub demosaic: Option<BayerPattern>,
     /// Crop window (in pixels). Applied before downsize.
     pub crop: Option<CropConfig>,
+    /// Decimation after the crop and before the downsize.
+    pub decimation: Option<DecimationConfig>,
     /// Downsize configuration. Ratios outside 1×..8× are clamped.
     pub downsize: Option<DownsizeConfig>,
 }
@@ -349,8 +785,11 @@ impl Pipe1Config {
             output,
             pitch_bytes,
             swap_rb: false,
+            line_removal: None,
+            input_decimation: None,
             demosaic: None,
             crop: None,
+            decimation: None,
             downsize: None,
         }
     }
@@ -375,6 +814,8 @@ pub struct Pipe2Config {
     pub swap_rb: bool,
     /// Crop window. Applied before downsize.
     pub crop: Option<CropConfig>,
+    /// Decimation after the crop and before the downsize.
+    pub decimation: Option<DecimationConfig>,
     /// Downsize configuration.
     pub downsize: Option<DownsizeConfig>,
 }
@@ -389,6 +830,7 @@ impl Pipe2Config {
             pitch_bytes,
             swap_rb: false,
             crop: None,
+            decimation: None,
             downsize: None,
         }
     }
@@ -679,6 +1121,7 @@ impl<'d, T: Instance> Pipe1<'d, T> {
     /// Configure Pipe1: input, VC, output format, pitch, optional demosaic,
     /// optional crop, optional downsize. Leaves the pipe disabled.
     pub fn configure(&mut self, cfg: &Pipe1Config) {
+        self.end_streaming();
         let r = T::regs();
 
         apply_input_source(cfg.source, cfg.swap_rb);
@@ -692,6 +1135,15 @@ impl<'d, T: Instance> Pipe1<'d, T> {
             w.set_dtida(cfg.csi_data_type & 0x3F);
             w.set_pipen(false);
         });
+
+        r.p1srcr().write(|w| {
+            if let Some(l) = cfg.line_removal {
+                w.set_cropen(true);
+                w.set_firstlinedel(l.first.min(7));
+                w.set_lastline(l.keep.unwrap_or(0) & 0x0FFF);
+            }
+        });
+        r.p1decr().write_value(decimation_reg(cfg.input_decimation));
 
         match cfg.demosaic {
             Some(pattern) => r.p1dmcr().modify(|w| {
@@ -715,6 +1167,8 @@ impl<'d, T: Instance> Pipe1<'d, T> {
             }
             None => r.p1crszr().modify(|w| w.set_enable(false)),
         }
+
+        r.p1dccr().write_value(decimation_reg(cfg.decimation));
 
         match cfg.downsize {
             Some(ds) => {
@@ -741,8 +1195,16 @@ impl<'d, T: Instance> Pipe1<'d, T> {
             w.set_format(crate::pac::dcmipp::vals::Ppformat::from_bits(cfg.output as u8));
             w.set_swaprb(cfg.swap_rb);
             w.set_dbm(false);
+            w.set_lmawe(false);
         });
         r.p1ppm0pr().modify(|w| w.set_pitch(cfg.pitch_bytes));
+        // The chroma of the semi-planar formats has the pitch of the luma, and U and V of
+        // the planar format half of it.
+        let pitch1 = match cfg.output {
+            PixelFormat::Yuv420Planar => cfg.pitch_bytes / 2,
+            _ => cfg.pitch_bytes,
+        };
+        r.p1ppm1pr().modify(|w| w.set_pitch(pitch1));
 
         self.dbm_enabled = false;
     }
@@ -761,6 +1223,7 @@ impl<'d, T: Instance> Pipe1<'d, T> {
         if Self::frame_len().is_some_and(|len| buffer.len() < len) {
             return Err(Error::BufferTooSmall);
         }
+        self.end_streaming();
         let _dma_write = dcache::DmaWrite::new(&mut *buffer);
 
         r.p1ppcr().modify(|w| w.set_dbm(false));
@@ -805,13 +1268,12 @@ impl<'d, T: Instance> Pipe1<'d, T> {
     /// sets its height.
     fn frame_len() -> Option<usize> {
         let r = T::regs();
-        let lines = if r.p1dscr().read().enable() {
-            r.p1dsszr().read().vsize()
-        } else if r.p1crszr().read().enable() {
-            r.p1crszr().read().vsize()
-        } else {
-            return None;
-        };
+        let lines = frame_lines(
+            r.p1crszr().read(),
+            r.p1dccr().read(),
+            r.p1dscr().read(),
+            r.p1dsszr().read(),
+        )?;
         Some(usize::from(r.p1ppm0pr().read().pitch()) * usize::from(lines))
     }
 
@@ -825,6 +1287,7 @@ impl<'d, T: Instance> Pipe1<'d, T> {
     ///
     /// [`stop`]: Self::stop
     pub unsafe fn start_continuous(&mut self, buf_a: *mut u8, buf_b: *mut u8) {
+        self.end_streaming();
         let r = T::regs();
         r.p1ppm0ar1().write(|w| w.set_m0a(buf_a as u32));
         r.p1ppm0ar2().write(|w| w.set_m0a(buf_b as u32));
@@ -882,13 +1345,12 @@ impl<'d, T: Instance> Pipe1<'d, T> {
 
     /// Stop whatever capture is running on Pipe1.
     pub fn stop(&mut self) {
+        P1_STREAM.on.store(false, Ordering::Relaxed);
         let r = T::regs();
         r.p1fctcr().modify(|w| w.set_cptreq(false));
         r.p1fscr().modify(|w| w.set_pipen(false));
-        r.p1ier().modify(|w| {
-            w.set_frameie(false);
-            w.set_ovrie(false);
-        });
+        r.p1ier().write(|_| {});
+        r.p1ppcr().modify(|w| w.set_lmawe(false));
         self.dbm_enabled = false;
     }
 
@@ -922,8 +1384,8 @@ impl<'d, T: Instance> Pipe1<'d, T> {
 
     /// Program the full 3×3 colour-conversion matrix and enable it.
     ///
-    /// Hardware applies `out = M · in + offset`, optionally clamped to
-    /// 8-bit unsigned. Coefficients are encoded in 11-bit signed Q2.8
+    /// Hardware applies `out = M · in + offset`, clamped to
+    /// [`ColorMatrix::clamp`]. Coefficients are encoded in 11-bit signed Q2.8
     /// (range `-4.0 ..= +3.996`); offsets are 10-bit signed integers
     /// (range `-512 ..= 511`) added to the matrix product.
     ///
@@ -962,9 +1424,8 @@ impl<'d, T: Instance> Pipe1<'d, T> {
         });
         r.p1cccr().write(|w| {
             w.set_enable(true);
-            w.set_clamp(m.clamp);
-            // type_ = false → unsigned 8-bit clip [0, 255] when CLAMP is on.
-            w.set_type_(false);
+            w.set_clamp(m.clamp != Clamp::Full);
+            w.set_type_(m.clamp == Clamp::Rgb);
         });
     }
 
@@ -978,9 +1439,9 @@ impl<'d, T: Instance> Pipe1<'d, T> {
         T::regs().p1cccr().write(|_| {});
     }
 
-    /// Enable / disable Pipe1's gamma stage (a fixed sRGB-2.2 curve in
-    /// hardware — there is no programmable LUT). Re-callable while
-    /// streaming.
+    /// Enable / disable the pipe's gamma stage (a fixed sRGB-2.2 curve in
+    /// hardware — there is no programmable LUT). Applies at once, not from
+    /// the next frame.
     pub fn set_gamma_enable(&mut self, enable: bool) {
         T::regs().p1gmcr().write(|w| w.set_enable(enable));
     }
@@ -990,30 +1451,16 @@ impl<'d, T: Instance> Pipe1<'d, T> {
     /// output rectangle. Call once before streaming starts; the hardware
     /// then refreshes the result registers at every end-of-frame.
     pub fn enable_rgb_stats(&mut self, width: u16, height: u16) {
-        let r = T::regs();
-        r.p1ststr().write(|w| {
-            w.set_hstart(0);
-            w.set_vstart(0);
-        });
-        r.p1stszr().write(|w| {
-            w.set_hsize(width & 0x0FFF);
-            w.set_vsize(height & 0x0FFF);
-            w.set_cropen(true);
-        });
-        // src: 4 = post-demosaic R, 5 = G, 6 = B (BSP `IS_DCMIPP_STAT_*`).
-        // mode = 0 (mean), bins = 0 (don't care for mean).
-        r.p1stcr(0).write(|w| {
-            w.set_src(crate::pac::dcmipp::vals::Statsrc::from_bits(4));
-            w.set_enable(true);
-        });
-        r.p1stcr(1).write(|w| {
-            w.set_src(crate::pac::dcmipp::vals::Statsrc::from_bits(5));
-            w.set_enable(true);
-        });
-        r.p1stcr(2).write(|w| {
-            w.set_src(crate::pac::dcmipp::vals::Statsrc::from_bits(6));
-            w.set_enable(true);
-        });
+        self.set_statistics_window(Some(CropConfig {
+            origin: (0, 0),
+            size: (width, height),
+        }));
+        for (n, source) in [StatSource::PostRed, StatSource::PostGreen, StatSource::PostBlue]
+            .into_iter()
+            .enumerate()
+        {
+            self.set_statistics(n, Some((source, StatMode::Average(StatRange::All))));
+        }
     }
 
     /// Read the most recently latched per-channel means (`P1ST{1,2,3}SR.accu`).
@@ -1022,13 +1469,308 @@ impl<'d, T: Instance> Pipe1<'d, T> {
     /// register description. Call only after `enable_rgb_stats` and at
     /// least one captured frame.
     pub fn read_rgb_means(&self) -> (u32, u32, u32) {
-        let r = T::regs();
-        (
-            r.p1stsr(0).read().accu(),
-            r.p1stsr(1).read().accu(),
-            r.p1stsr(2).read().accu(),
-        )
+        self.statistics().into()
     }
+
+    /// Remove bad pixels, found by comparing each component of a raw Bayer frame with its
+    /// neighbours on the line: `Some(strength)` from 0 (the most tolerant) to 7, or `None` for
+    /// none. Only for raw Bayer: it corrupts RGB and YUV frames. See
+    /// [`bad_pixel_count`](Self::bad_pixel_count).
+    pub fn set_bad_pixel_removal(&mut self, strength: Option<u8>) {
+        T::regs().p1bprcr().write(|w| {
+            w.set_enable(strength.is_some());
+            w.set_strength(strength.unwrap_or(0).min(7));
+        });
+    }
+
+    /// The number of components that bad pixel removal replaced in the last frame, up to 4095.
+    /// RM0486 suggests keeping it in a range by adjusting the strength.
+    pub fn bad_pixel_count(&self) -> u16 {
+        T::regs().p1bprsr().read().badcnt()
+    }
+
+    /// Subtract `level` from the components, or nothing with `None`.
+    pub fn set_black_level(&mut self, level: Option<BlackLevel>) {
+        T::regs().p1blccr().write(|w| {
+            if let Some(l) = level {
+                w.set_enable(true);
+                w.set_blcr(l.r);
+                w.set_blcg(l.g);
+                w.set_blcb(l.b);
+            }
+        });
+    }
+
+    /// Multiply the components by `gains`, after the black level and before the
+    /// demosaicing: for the exposure and the white balance. Each gain is from 0.0 to 255.0, in
+    /// steps of 1/128 up to 2.0 and 8 significant bits above; or `None` for 1.0.
+    pub fn set_exposure(&mut self, gains: Option<RgbGains>) {
+        let r = T::regs();
+        match gains {
+            Some(g) => {
+                let (mr, sr) = exposure_gain(g.r);
+                let (mg, sg) = exposure_gain(g.g);
+                let (mb, sb) = exposure_gain(g.b);
+                r.p1excr2().write(|w| {
+                    w.set_multg(mg);
+                    w.set_shfg(sg);
+                    w.set_multb(mb);
+                    w.set_shfb(sb);
+                });
+                r.p1excr1().write(|w| {
+                    w.set_multr(mr);
+                    w.set_shfr(sr);
+                    w.set_enable(true);
+                });
+            }
+            None => r.p1excr1().write(|_| {}),
+        }
+    }
+
+    /// Set the strengths of the demosaicing filters. They apply when
+    /// [`Pipe1Config::demosaic`] is set. At once, not from the next frame.
+    pub fn set_demosaic_filters(&mut self, f: DemosaicFilters) {
+        T::regs().p1dmcr().modify(|w| {
+            w.set_edge(f.edge.min(7));
+            w.set_lineh(f.line_h.min(7));
+            w.set_linev(f.line_v.min(7));
+            w.set_peak(f.peak.min(7));
+        });
+    }
+
+    /// Scale the R, G and B of each pixel by a factor of its luma, `R / 4 + G / 2 + B / 4`: the
+    /// entries of `lut` are the factors at a luma of 0, 16, 32, 48, 64, 96, 128, 192 and 256,
+    /// linear in between, in 16ths from 0 to 63 (16 keeps the pixel as it is). `None` for none.
+    /// Brightens the shadows and compresses the highlights, after a lower exposure that keeps the
+    /// highlights from clipping.
+    ///
+    /// RM0486 (rev 3) has the entries at multiples of 32 instead, but the STM32N657 doesn't.
+    pub fn set_contrast(&mut self, lut: Option<[u8; 9]>) {
+        let r = T::regs();
+        match lut {
+            Some(l) => {
+                let l = l.map(|v| v.min(63));
+                r.p1ctcr2().write(|w| {
+                    w.set_lum1(l[1]);
+                    w.set_lum2(l[2]);
+                    w.set_lum3(l[3]);
+                    w.set_lum4(l[4]);
+                });
+                r.p1ctcr3().write(|w| {
+                    w.set_lum5(l[5]);
+                    w.set_lum6(l[6]);
+                    w.set_lum7(l[7]);
+                    w.set_lum8(l[8]);
+                });
+                r.p1ctcr1().write(|w| {
+                    w.set_lum0(l[0]);
+                    w.set_enable(true);
+                });
+            }
+            None => r.p1ctcr1().write(|_| {}),
+        }
+    }
+
+    /// Set statistics accumulator `n`, 0 to 2, to sum `source` over each frame with `mode`, or
+    /// turn it off with `None`. The sums are read with [`statistics`](Self::statistics).
+    pub fn set_statistics(&mut self, n: usize, stat: Option<(StatSource, StatMode)>) {
+        assert!(n < 3);
+        T::regs().p1stcr(n).write(|w| {
+            if let Some((source, mode)) = stat {
+                w.set_enable(true);
+                w.set_src(crate::pac::dcmipp::vals::Statsrc::from_bits(source as u8));
+                match mode {
+                    StatMode::Average(range) => w.set_bins(range as u8),
+                    StatMode::Bins(bins) => {
+                        w.set_mode(true);
+                        w.set_bins(bins as u8);
+                    }
+                }
+            }
+        });
+    }
+
+    /// Limit the statistics to `window`, in pixels of the frame after
+    /// [`Pipe1Config::line_removal`] and [`Pipe1Config::input_decimation`], before the crop, or let
+    /// them take the whole frame with `None`.
+    pub fn set_statistics_window(&mut self, window: Option<CropConfig>) {
+        let r = T::regs();
+        match window {
+            Some(w) => {
+                r.p1ststr().write(|s| {
+                    s.set_hstart(w.origin.0 & 0x0FFF);
+                    s.set_vstart(w.origin.1 & 0x0FFF);
+                });
+                r.p1stszr().write(|s| {
+                    s.set_hsize(w.size.0 & 0x0FFF);
+                    s.set_vsize(w.size.1 & 0x0FFF);
+                    s.set_cropen(true);
+                });
+            }
+            None => r.p1stszr().write(|_| {}),
+        }
+    }
+
+    /// The results of the three statistics accumulators over the last frame, see
+    /// [`StatMode`].
+    pub fn statistics(&self) -> [u32; 3] {
+        let r = T::regs();
+        [0, 1, 2].map(|n| r.p1stsr(n).read().accu())
+    }
+
+    /// Draw the outlines of up to 8 `regions` onto the picture, all with lines of `width`, or none
+    /// with an empty slice. In pixels of the output, after the crop and the downsize. The gamma and
+    /// the YUV conversion come after it: they change the colour of the lines.
+    pub fn set_regions(&mut self, regions: &[Region], width: LineWidth) {
+        let r = T::regs();
+        set_regions(|n| r.p1ri(n), r.p1cmricr(), regions, width);
+    }
+
+    /// Convert RGB to YUV with `m` after the gamma, for the YUV output formats, or not with
+    /// `None`. See [`ColorMatrix::RGB_TO_YUV601`] and the others.
+    ///
+    /// Turning it on or off applies from the next frame, but another matrix while it's on at once.
+    pub fn set_yuv_conversion(&mut self, m: Option<ColorMatrix>) {
+        let r = T::regs();
+        let Some(m) = m else {
+            r.p1yuvcr().write(|_| {});
+            return;
+        };
+        let c = m.coeffs.map(|row| row.map(q28_to_reg11));
+        let o = m.offsets.map(offset_to_reg10);
+        r.p1yuvrr1().write(|w| {
+            w.set_rr(c[0][0]);
+            w.set_rg(c[0][1]);
+        });
+        r.p1yuvrr2().write(|w| {
+            w.set_rb(c[0][2]);
+            w.set_ra(o[0]);
+        });
+        r.p1yuvgr1().write(|w| {
+            w.set_gr(c[1][0]);
+            w.set_gg(c[1][1]);
+        });
+        r.p1yuvgr2().write(|w| {
+            w.set_gb(c[1][2]);
+            w.set_ga(o[1]);
+        });
+        r.p1yuvbr1().write(|w| {
+            w.set_br(c[2][0]);
+            w.set_bg(c[2][1]);
+        });
+        r.p1yuvbr2().write(|w| {
+            w.set_bb(c[2][2]);
+            w.set_ba(o[2]);
+        });
+        r.p1yuvcr().write(|w| {
+            w.set_enable(true);
+            w.set_clamp(m.clamp != Clamp::Full);
+            w.set_type_(m.clamp == Clamp::Rgb);
+        });
+    }
+
+    /// Stop a stream of [`start_streaming`](Self::start_streaming), if there is one, so that
+    /// another kind of capture can start.
+    fn end_streaming(&mut self) {
+        if P1_STREAM.on.load(Ordering::Relaxed) {
+            self.stop();
+        }
+    }
+
+    /// Start capturing continuously into rings of `wrap_lines` lines at `planes`: the first
+    /// plane, and the second of the semi-planar formats; not for the planar one. Each frame starts at the
+    /// start of the rings. A line event comes every `event_lines` lines, and at the end of the
+    /// frame: see [`wait_position`](Self::wait_position). Both counts are powers of two up to
+    /// 128.
+    ///
+    /// The planes take `wrap_lines` lines of the pitch, the chroma plane of YUV 4:2:0 half as
+    /// many. They must be 16-byte aligned.
+    ///
+    /// # Safety
+    ///
+    /// The rings must stay valid, and be left to the DCMIPP and its readers, until
+    /// [`stop`](Self::stop) is called. The D-cache maintenance of the rings is the caller's: none of
+    /// their lines may be dirty when the DCMIPP writes them, and the CPU must invalidate what it
+    /// reads.
+    pub unsafe fn start_streaming(&mut self, planes: [*mut u8; 2], wrap_lines: u16, event_lines: u16) {
+        let lines = |n: u16| {
+            assert!(n.is_power_of_two() && n <= 128);
+            crate::pac::dcmipp::vals::Lines::from_bits(n.trailing_zeros() as u8)
+        };
+        assert!(
+            planes.iter().all(|p| *p as usize % 16 == 0),
+            "DCMIPP buffers must be 16-byte aligned"
+        );
+        let r = T::regs();
+        assert!(
+            r.p1ppcr().read().format().to_bits() != PixelFormat::Yuv420Planar as u8,
+            "no streaming of the planar format, which has a third plane"
+        );
+        self.end_streaming();
+        r.p1ppm0ar1().write(|w| w.set_m0a(planes[0] as u32));
+        r.p1ppm1ar1().write(|w| w.set_m1a(planes[1] as u32));
+        r.p1ppcr().modify(|w| {
+            w.set_dbm(false);
+            w.set_lmawe(true);
+            w.set_lmawm(lines(wrap_lines));
+            w.set_linemult(lines(event_lines));
+        });
+        P1_STREAM.frame.store(0, Ordering::Relaxed);
+        P1_STREAM.events.store(0, Ordering::Relaxed);
+        r.p1fcr().write(|w| {
+            w.set_clinef(true);
+            w.set_cframef(true);
+            w.set_cvsyncf(true);
+            w.set_covrf(true);
+        });
+        // After the flags of the capture before are cleared.
+        P1_STREAM.on.store(true, Ordering::Release);
+        r.p1ier().write(|w| {
+            w.set_lineie(true);
+            w.set_frameie(true);
+            w.set_vsyncie(true);
+            w.set_ovrie(true);
+        });
+        r.p1fctcr().modify(|w| {
+            w.set_cptmode(false);
+            w.set_cptreq(true);
+        });
+        r.p1fscr().modify(|w| w.set_pipen(true));
+        self.dbm_enabled = false;
+    }
+
+    /// Where the stream of [`start_streaming`](Self::start_streaming) is.
+    pub fn position(&self) -> StreamPosition {
+        P1_STREAM.position()
+    }
+
+    /// Wait until the stream of [`start_streaming`](Self::start_streaming) has `events` line
+    /// events of `frame`, or the end of it, or is past it. Returns where it is.
+    pub async fn wait_position(&mut self, frame: u32, events: u32) -> StreamPosition {
+        poll_fn(|cx| {
+            PIPE1_STATE.waker.register(cx.waker());
+            let p = P1_STREAM.position();
+            let ahead = p.frame.wrapping_sub(frame) as i32;
+            if ahead > 0 || (ahead == 0 && (p.events >= events || p.done)) {
+                Poll::Ready(p)
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
+    }
+}
+
+/// The multiplier and the shift of an exposure gain: `gain = mult / 128 * 2^shift`, with the
+/// largest multiplier, so the most precision.
+fn exposure_gain(gain: f32) -> (u8, u8) {
+    let gain = gain.clamp(0.0, 255.0);
+    let mut shift = 0;
+    while shift < 7 && gain * 128.0 / (1u32 << shift) as f32 > 255.0 {
+        shift += 1;
+    }
+    let mult = round_half_away_from_zero(gain * 128.0 / (1u32 << shift) as f32).clamp(0, 255);
+    (mult as u8, shift)
 }
 
 impl<'d, T: Instance> Drop for Pipe1<'d, T> {
@@ -1078,6 +1820,8 @@ impl<'d, T: Instance> Pipe2<'d, T> {
             }
             None => r.p2crszr().modify(|w| w.set_enable(false)),
         }
+
+        r.p2dccr().write_value(decimation_reg(cfg.decimation));
 
         match cfg.downsize {
             Some(ds) => {
@@ -1168,13 +1912,12 @@ impl<'d, T: Instance> Pipe2<'d, T> {
     /// sets its height.
     fn frame_len() -> Option<usize> {
         let r = T::regs();
-        let lines = if r.p2dscr().read().enable() {
-            r.p2dsszr().read().vsize()
-        } else if r.p2crszr().read().enable() {
-            r.p2crszr().read().vsize()
-        } else {
-            return None;
-        };
+        let lines = frame_lines(
+            r.p2crszr().read(),
+            r.p2dccr().read(),
+            r.p2dscr().read(),
+            r.p2dsszr().read(),
+        )?;
         Some(usize::from(r.p2ppm0pr().read().pitch()) * usize::from(lines))
     }
 
@@ -1254,6 +1997,21 @@ impl<'d, T: Instance> Pipe2<'d, T> {
         });
         self.dbm_enabled = false;
     }
+
+    /// Enable / disable the pipe's gamma stage (a fixed sRGB-2.2 curve in
+    /// hardware — there is no programmable LUT). Applies at once, not from
+    /// the next frame.
+    pub fn set_gamma_enable(&mut self, enable: bool) {
+        T::regs().p2gmcr().write(|w| w.set_enable(enable));
+    }
+
+    /// Draw the outlines of up to 8 `regions` onto the picture, all with lines of `width`, or none
+    /// with an empty slice. In pixels of the output, after the crop and the downsize. The gamma comes
+    /// after it: it changes the colour of the lines.
+    pub fn set_regions(&mut self, regions: &[Region], width: LineWidth) {
+        let r = T::regs();
+        set_regions(|n| r.p2ri(n), r.p2cmricr(), regions, width);
+    }
 }
 
 impl<'d, T: Instance> Drop for Pipe2<'d, T> {
@@ -1288,4 +2046,83 @@ foreach_interrupt! {
             type Interrupt = crate::interrupt::typelevel::$irq;
         }
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The matrices, in 256ths, are the examples of RM0486, table 349.
+    #[test]
+    fn matrices() {
+        let regs = |m: ColorMatrix| {
+            let c = m.coeffs.map(|row| row.map(|v| round_half_away_from_zero(v * 256.0)));
+            let o = m.offsets.map(round_half_away_from_zero);
+            [0, 1, 2].map(|n| [c[n][0], c[n][1], c[n][2], o[n]])
+        };
+        for (m, expected) in [
+            (
+                ColorMatrix::RGB_TO_YUV601,
+                [[112, -94, -18, 128], [66, 129, 25, 16], [-38, -74, 112, 128]],
+            ),
+            (
+                ColorMatrix::RGB_TO_YUV709,
+                [[112, -102, -10, 128], [47, 157, 16, 16], [-26, -87, 112, 128]],
+            ),
+            (
+                ColorMatrix::YUV601_TO_RGB,
+                [[409, 298, 0, -223], [-208, 298, -100, 135], [0, 298, 517, -277]],
+            ),
+            (
+                ColorMatrix::YUV709_TO_RGB,
+                [[459, 298, 0, -248], [-137, 298, -55, 77], [0, 298, 541, -289]],
+            ),
+        ] {
+            for (row, expected) in regs(m).iter().zip(expected) {
+                for (v, e) in row.iter().zip(expected) {
+                    assert!(v.abs_diff(e) <= 1, "{row:?} for {expected:?}");
+                }
+            }
+        }
+    }
+
+    /// RGB to YUV and back is where it started.
+    #[test]
+    fn inverse_matrices() {
+        for (to, from) in [
+            (ColorMatrix::RGB_TO_YUV601, ColorMatrix::YUV601_TO_RGB),
+            (ColorMatrix::RGB_TO_YUV601_FULL, ColorMatrix::YUV601_FULL_TO_RGB),
+            (ColorMatrix::RGB_TO_YUV709, ColorMatrix::YUV709_TO_RGB),
+            (ColorMatrix::RGB_TO_YUV709_FULL, ColorMatrix::YUV709_FULL_TO_RGB),
+        ] {
+            let apply = |m: ColorMatrix, p: [f32; 3]| {
+                [0, 1, 2].map(|n| (0..3).map(|i| m.coeffs[n][i] * p[i]).sum::<f32>() + m.offsets[n])
+            };
+            for p in [[0.0, 0.0, 0.0], [255.0, 255.0, 255.0], [200.0, 30.0, 90.0]] {
+                let back = apply(from, apply(to, p));
+                assert!(
+                    back.iter().zip(p).all(|(a, b)| (a - b).abs() < 0.01),
+                    "{back:?} for {p:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn exposure_gains() {
+        for (gain, expected) in [
+            (0.0, (0, 0)),
+            (1.0, (128, 0)),
+            (1.99, (255, 0)),
+            (2.0, (128, 1)),
+            // The examples of RM0486.
+            (2.5, (160, 1)),
+            (6.4, (205, 2)),
+            (255.0, (255, 7)),
+            (1000.0, (255, 7)),
+            (-1.0, (0, 0)),
+        ] {
+            assert_eq!(exposure_gain(gain), expected, "{gain}");
+        }
+    }
 }

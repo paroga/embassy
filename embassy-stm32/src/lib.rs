@@ -399,6 +399,8 @@ pub mod uid;
 pub mod usart;
 #[cfg(any(usb, otg))]
 pub mod usb;
+#[cfg(venc)]
+pub mod venc;
 #[cfg(vrefbuf)]
 pub mod vrefbuf;
 #[cfg(iwdg)]

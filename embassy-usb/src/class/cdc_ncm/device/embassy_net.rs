@@ -70,9 +70,33 @@ impl<'d, D: Driver<'d>> Runner<'d, D> {
             }
         };
         let tx_fut = async move {
+            // A packet that didn't fit in the NTB before.
+            let mut next = None;
             loop {
-                let p = tx_chan.tx().await;
-                if let Err(e) = self.tx_usb.write_packet(&p).await {
+                let p = match next.take() {
+                    Some(p) => p,
+                    None => tx_chan.tx().await,
+                };
+                if p.len() > self.tx_usb.max_packet_len() {
+                    warn!("Failed to TX packet: too long");
+                    continue;
+                }
+                // Each packet the stack has queued meanwhile goes in the same NTB, as long as
+                // they fit.
+                let res = self
+                    .tx_usb
+                    .write_packets(|ntb| {
+                        ntb.push(&p);
+                        drop(p);
+                        while let Some(p) = tx_chan.try_tx() {
+                            if !ntb.push(&p) {
+                                next = Some(p);
+                                break;
+                            }
+                        }
+                    })
+                    .await;
+                if let Err(e) = res {
                     warn!("Failed to TX packet: {:?}", e);
                 }
             }

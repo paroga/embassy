@@ -36,6 +36,7 @@ cargo test --manifest-path ./embassy-stm32/Cargo.toml --no-default-features --fe
 cargo test --manifest-path ./embassy-stm32/Cargo.toml --no-default-features --features stm32l476rg,time-driver-any,test --lib lcd::
 cargo test --manifest-path ./embassy-stm32/Cargo.toml --no-default-features --features stm32n657x0,time-driver-any,test --lib jpeg::
 cargo test --manifest-path ./embassy-stm32/Cargo.toml --no-default-features --features stm32u585ai,time-driver-any,test --lib gpdma::
+cargo test --manifest-path ./embassy-stm32/Cargo.toml --no-default-features --features stm32n657x0,time-driver-any,test --lib venc::
 
 cargo test --manifest-path ./cyw43/Cargo.toml --features log,host-auth
 
@@ -47,4 +48,5 @@ cargo test --manifest-path ./embassy-usb-dfu/Cargo.toml --features dfu
 cargo test --manifest-path ./embassy-usb/Cargo.toml
 cargo test --manifest-path ./embassy-usb/Cargo.toml --features superspeed
 cargo test --manifest-path ./embassy-usb-synopsys-otg/Cargo.toml
+cargo test --manifest-path ./embassy-usb-synopsys-otg/Cargo.toml --features host
 cargo test --manifest-path ./embassy-net/Cargo.toml --features tcp,dhcpv4,medium-ethernet,ipv6

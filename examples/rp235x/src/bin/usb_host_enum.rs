@@ -25,7 +25,7 @@ use embassy_usb::class::gip::host::find_gip;
 use embassy_usb::class::hid::host::find_hid;
 use embassy_usb::class::hub::host::{HubEvent, HubHandler};
 use embassy_usb::class::msc::host::find_msc;
-use embassy_usb::class::uac::host::descriptors::AudioInterfaceCollection;
+use embassy_usb::class::uac::host::find_uac;
 use embassy_usb::class::vcp::host::cp210x::{find_cp210x, id};
 use embassy_usb::host::descriptor::{ConfigurationDescriptorChain, DeviceDescriptor};
 use embassy_usb::host::handler::{EnumerationInfo, HandlerEvent};
@@ -261,10 +261,8 @@ fn classify(dev: &DeviceDescriptor, config: &[u8]) -> Kind {
     if find_gip(config).is_some() {
         return Kind::Gip;
     }
-    if let Ok(cfg) = ConfigurationDescriptorChain::try_from_slice(config) {
-        if AudioInterfaceCollection::try_from_configuration(&cfg).is_ok() {
-            return Kind::Audio;
-        }
+    if find_uac(config).is_some() {
+        return Kind::Audio;
     }
 
     // A composite device declares class 0 at the device level and puts the real class on

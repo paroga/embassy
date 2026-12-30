@@ -40,6 +40,10 @@ pub struct Config<'d> {
     pub feature_unit: heapless::Vec<FeatureUnitControls, MAX_AUDIO_CHANNEL_COUNT, u8>,
     /// Packets the driver may queue on the stream endpoint; see [`EndpointOptions::buffers`].
     pub buffers: u8,
+    /// The milliseconds of samples a packet has room for. The host takes a packet per
+    /// millisecond; one that skips some of them, as those of some phones and tablets do, gets
+    /// all of the samples only if a later packet can carry more than a millisecond of them.
+    pub packet_ms: u8,
 }
 
 impl<'d> Config<'d> {
@@ -52,6 +56,7 @@ impl<'d> Config<'d> {
             input_terminal: TerminalType::InMicrophone,
             feature_unit: heapless::Vec::new(),
             buffers: 1,
+            packet_ms: 1,
         }
     }
 }
@@ -68,7 +73,7 @@ pub struct AudioSource<'d, D: Driver<'d>> {
 impl<'d, D: Driver<'d>> AudioSource<'d, D> {
     /// Creates a new [`AudioSource`] device, and registers its control handler.
     ///
-    /// The streaming endpoint's packet size is one full-speed frame (1 ms) of
+    /// The streaming endpoint's packet size is [`Config::packet_ms`] of
     /// samples at the highest sample rate, plus one frame of slack: the
     /// source's clock is its own, and it is allowed to get a sample per
     /// channel ahead of the host.
@@ -77,7 +82,7 @@ impl<'d, D: Driver<'d>> AudioSource<'d, D> {
     ///
     /// If `config` has no sample rate or more than ten, no channel or more
     /// than twelve, channels duplicated or out of `wChannelConfig` bit order,
-    /// a sample rate above 24 bits, a packet size above the 1023-byte
+    /// a sample rate above 24 bits, a `packet_ms` of 0, a packet size above the 1023-byte
     /// full-speed limit, [`TerminalType::UsbStreaming`] as the input
     /// terminal, a nonempty `feature_unit` without exactly one entry for the
     /// master and each audio channel, unsupported control bits, or a too-small
@@ -90,6 +95,7 @@ impl<'d, D: Driver<'d>> AudioSource<'d, D> {
             input_terminal,
             feature_unit,
             buffers,
+            packet_ms,
         } = config;
 
         // Terminal topology:
@@ -103,13 +109,14 @@ impl<'d, D: Driver<'d>> AudioSource<'d, D> {
             feature_unit,
         };
 
-        // One millisecond of samples at the fastest rate, plus one frame of
+        // `packet_ms` of samples at the fastest rate, plus one frame of
         // slack, computed in u64 so no sample rate can overflow it. The source
-        // always declares 1 ms packets — full-speed framing, where isochronous
+        // always declares a packet per 1 ms — full-speed framing, where isochronous
         // payloads are at most 1023 bytes [USB 2.0 5.6.3].
+        assert!(packet_ms > 0, "a packet holds at least a millisecond of samples");
         let frame_bytes = channels.len() as u64 * sample_width as u64;
         let max_rate = sample_rates_hz.iter().copied().max().unwrap_or(0);
-        let max_packet_size = (max_rate as u64 * frame_bytes).div_ceil(1000) + frame_bytes;
+        let max_packet_size = (max_rate as u64 * u64::from(packet_ms) * frame_bytes).div_ceil(1000) + frame_bytes;
         assert!(
             max_packet_size <= 1023,
             "at most 1023 bytes per full-speed isochronous packet"

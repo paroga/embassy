@@ -213,6 +213,24 @@ impl<'d, T: Instance> Driver<'d, T> {
 
         Self::new_inner(PhyType::ExternalHighSpeed, ep_out_buffer, config)
     }
+
+    /// Move the data by DMA, on cores with an internal DMA (the OTG_HS cores), in buffer DMA
+    /// mode. Full-speed cores keep moving it with the CPU.
+    ///
+    /// The endpoints' buffers come from `buffer` then, and `ep_out_buffer` is not used. Each
+    /// endpoint takes its max packet size, rounded up to 32 bytes, EP0 32 bytes more; the bulk
+    /// endpoints share the rest. `buffer`, and the rings of endpoint readers and writers, must be
+    /// in memory the DMA can reach, which excludes the DTCM on the STM32F7 and STM32H7.
+    /// See [`Driver::with_dma`](embassy_usb_synopsys_otg::Driver::with_dma).
+    ///
+    /// Call this before the endpoints are allocated.
+    pub fn with_dma(self, buffer: &'d mut [u8]) -> Self {
+        T::dma_init();
+        Self {
+            inner: self.inner.with_dma(buffer),
+            ..self
+        }
+    }
 }
 
 impl<'d, T: Instance> embassy_usb_driver::Driver<'d> for Driver<'d, T> {
@@ -330,6 +348,8 @@ impl<'d, T: Instance> Bus<'d, T> {
             return;
         }
 
+        // Stops the endpoints' tasks: they must not touch the core once its clock is off.
+        self.inner.deinit_device();
         T::Interrupt::disable();
 
         #[cfg(all(any(stm32wba, stm32h5ef), peri_usb_otg_hs))]
@@ -442,6 +462,9 @@ pub(super) trait SealedInstance {
     /// Called by `common_init` before the OTG core is enabled and reset. Empty for every
     /// family whose PHY is handled by the core's own clock/power gating.
     fn phy_init() {}
+
+    /// Let the core's DMA reach memory, if it needs more than the defaults for that.
+    fn dma_init() {}
 }
 
 /// STM32N6: map the PHY reference clock to `USBPHYC_CR.FSEL`.
@@ -809,6 +832,14 @@ foreach_interrupt!(
                 STATE.as_state()
             }
 
+            // The core's DMA is a bus master of its own. With its reset attributes, it can't reach
+            // the secure SRAM aliases the CPU uses; give it those of the CPU, CID 1, secure and
+            // privileged, which the RISAF setup of `init` lets through.
+            fn dma_init() {
+                use crate::rif::{RifMaster, RifMasterAttributes};
+                RifMaster::Otg1.set_attributes(&RifMasterAttributes::new(1, true, true));
+            }
+
             fn phy_init() {
                 let fsel = fsel_from_freq(<Self as crate::rcc::SealedRccPeripheral>::frequency());
                 let rcc = crate::pac::RCC;
@@ -894,6 +925,14 @@ foreach_interrupt!(
                 const EP_COUNT: usize = crate::peripherals::USB2_OTG_HS::ENDPOINT_COUNT;
                 static STATE: StateStorage<EP_COUNT> = StateStorage::new(CriticalSectionRawMutex::new());
                 STATE.as_state()
+            }
+
+            // The core's DMA is a bus master of its own. With its reset attributes, it can't reach
+            // the secure SRAM aliases the CPU uses; give it those of the CPU, CID 1, secure and
+            // privileged, which the RISAF setup of `init` lets through.
+            fn dma_init() {
+                use crate::rif::{RifMaster, RifMasterAttributes};
+                RifMaster::Otg2.set_attributes(&RifMasterAttributes::new(1, true, true));
             }
 
             fn phy_init() {
@@ -1078,6 +1117,24 @@ mod host_impl {
                 inner: OtgHostDriver::new(instance),
                 phantom: PhantomData,
                 _wake_guard: crate::rcc::WakeGuard::new(crate::rcc::PowerMode::Sleep),
+            }
+        }
+
+        /// Move the data by DMA, on cores with an internal DMA: the OTG_HS cores, in
+        /// scatter/gather (descriptor) DMA mode where they support it. Full-speed cores keep
+        /// moving it with the CPU.
+        ///
+        /// `buffer` holds 512 bytes for the periodic schedule, and a region per host channel
+        /// for its DMA descriptor and bounce buffer: 512 bytes per channel serve control and
+        /// full-speed pipes, high-speed bulk and interrupt pipes need 1 KB. Isochronous IN
+        /// streams receive into their ring. `buffer` and the rings must be in memory the DMA can
+        /// reach, which excludes the DTCM on the STM32F7 and STM32H7. See
+        /// [`OtgHost::with_dma`](embassy_usb_synopsys_otg::host::OtgHost::with_dma).
+        pub fn with_dma(self, buffer: &'d mut [u8]) -> Self {
+            T::dma_init();
+            Self {
+                inner: self.inner.with_dma(buffer),
+                ..self
             }
         }
 

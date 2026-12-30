@@ -8,15 +8,17 @@
 #![doc = document_features::document_features!(feature_label = r#"<span class="stab portability"><code>{feature}</code></span>"#)]
 
 // This must go FIRST so that all the other modules see its macros.
+mod dcache;
 mod fmt;
 mod shared_raw_mutex;
+mod stream;
 
 use core::cell::UnsafeCell;
 use core::cmp::min;
 use core::future::{Future, poll_fn};
 use core::marker::PhantomData;
 use core::pin::pin;
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering};
 use core::task::{Context, Poll};
 
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
@@ -30,6 +32,7 @@ use embassy_usb_driver::{
 
 use crate::fmt::Bytes;
 pub use crate::shared_raw_mutex::SharedRawMutex;
+pub use crate::stream::{OtgReader, OtgWriter};
 
 pub mod otg_v1;
 
@@ -45,6 +48,7 @@ where
 {
     trace!("irq");
     let ep_count = state.endpoint_count();
+    let dma = state.dma.load(Ordering::Relaxed);
 
     let ints = r.gintsts().read();
     if ints.wkupint() || ints.usbsusp() || ints.usbrst() || ints.enumdne() || ints.otgint() || ints.srqint() {
@@ -52,7 +56,7 @@ where
         r.gintmsk().write(|w| {
             w.set_iepint(true);
             w.set_oepint(true);
-            w.set_rxflvlm(true);
+            w.set_rxflvlm(!dma);
         });
         state.bus_waker.wake();
 
@@ -61,8 +65,8 @@ where
         state.ep_states[0].out_waker.wake();
     }
 
-    // Handle RX
-    while r.gintsts().read().rxflvl() {
+    // Handle RX. In DMA mode the core empties the RX FIFO itself.
+    while !dma && r.gintsts().read().rxflvl() {
         let status = r.grxstsp().read();
         trace!("=== status {:08x}", status.0);
         let ep_num = status.epnum() as usize;
@@ -157,6 +161,10 @@ where
                 // clear all
                 r.diepint(ep_num).write_value(ep_ints);
 
+                if dma && ep_ints.0 & EPINT_AHBERR != 0 {
+                    error!("DMA bus error on in ep={}", ep_num);
+                }
+
                 if ep_ints.xfrc() {
                     state.ep_states[ep_num]
                         .in_done_frame
@@ -194,7 +202,9 @@ where
                 // clear all
                 r.doepint(ep_num).write_value(ep_ints);
 
-                if ep_ints.stup() {
+                if dma {
+                    on_out_dma_interrupt(r, state, ep_num, ep_ints);
+                } else if ep_ints.stup() {
                     state.cp_state.setup_ready.store(true, Ordering::Release);
                 }
                 state.ep_states[ep_num].out_waker.wake();
@@ -203,6 +213,33 @@ where
 
             ep_mask >>= 1;
             ep_num += 1;
+        }
+    }
+
+    // Start of the frame after the one a high-bandwidth isochronous IN transfer was armed for, see below.
+    if ints.sof() {
+        r.gintsts().write(|w| w.set_sof(true));
+        state.mutex.lock(|| r.gintmsk().modify(|w| w.set_sofm(false)));
+        let dsts = r.dsts().read();
+        let frame_mask = frame_mask(dsts.enumspd() == vals::Dspd::HIGH_SPEED);
+        for ep_num in 0..ep_count {
+            let ep = &state.ep_states[ep_num];
+            let diepctl = r.diepctl(ep_num).read();
+            if diepctl.eptyp() != vals::Eptyp::ISOCHRONOUS || ep.in_transactions.load(Ordering::Relaxed) <= 1 {
+                continue;
+            }
+            let discarded = state.mutex.lock(|| {
+                let ahead = ep.iso_in_deadline.load(Ordering::Acquire).wrapping_sub(dsts.fnsof()) & frame_mask;
+                // The host collected some of the packets in the frame that ended. The others must not go out in
+                // a later one, where the host takes them for the start of a transfer.
+                r.diepctl(ep_num).read().epena()
+                    && ahead > frame_mask / 2 + 1
+                    && iso_in_sent(r, ep, ep_num) > 0
+                    && discard_iso_in(r, ep, ep_num)
+            });
+            if discarded {
+                ep.in_waker.wake();
+            }
         }
     }
 
@@ -236,7 +273,18 @@ where
                     let deadline = state.ep_states[*ep_num].iso_in_deadline.load(Ordering::Acquire);
                     // A packet is armed up to half the frame counter ahead.
                     let ahead = deadline.wrapping_sub(frame_number) & frame_mask;
-                    ahead == 0 || ahead > frame_mask / 2 + 1
+                    // The host can still be collecting the packets of a high-bandwidth endpoint
+                    // in the rest of their microframe: setting NAK would cut the transfer short.
+                    // If it collects only some, the start of the next microframe discards the
+                    // others. If it collects none, they stay for the next frame of the same parity.
+                    let high_bandwidth = state.ep_states[*ep_num].in_transactions.load(Ordering::Relaxed) > 1;
+                    if ahead == 0 && high_bandwidth {
+                        state.mutex.lock(|| {
+                            r.gintsts().write(|w| w.set_sof(true));
+                            r.gintmsk().modify(|w| w.set_sofm(true));
+                        });
+                    }
+                    (ahead == 0 && !high_bandwidth) || ahead > frame_mask / 2 + 1
                 }
         }) {
             trace!("Unsent message at EOF for ep: {}, frame: {}", ep_num, frame_number);
@@ -247,16 +295,22 @@ where
             // disabled before this sets the flag.
             let discarded = state.mutex.lock(|| {
                 let rearms = ep.iso_in_rearms.load(Ordering::Relaxed);
-                if rearms > 0 {
+                if rearms > 0 && iso_in_sent(r, ep, ep_num) == 0 {
                     ep.iso_in_rearms.store(rearms - 1, Ordering::Relaxed);
                     let frame = frame_number.wrapping_add(1) & frame_mask;
                     ep.iso_in_deadline.store(frame, Ordering::Release);
-                    let len = ep.iso_in_len.load(Ordering::Relaxed);
-                    r.dieptsiz(ep_num).write(|w| {
-                        w.set_mcnt(1);
-                        w.set_pktcnt(1);
-                        w.set_xfrsiz(u32::from(len));
-                    });
+                    // In DMA mode, XFRSIZ counts what the core fetched into the FIFO: written back,
+                    // the core would fetch the packet a second time, from past its end.
+                    if !dma {
+                        let len = ep.iso_in_len.load(Ordering::Relaxed);
+                        let mps = ep.max_packet_size(Direction::In).max(1);
+                        let packets = len.div_ceil(mps).max(1);
+                        r.dieptsiz(ep_num).write(|w| {
+                            w.set_mcnt(packets as u8);
+                            w.set_pktcnt(packets);
+                            w.set_xfrsiz(u32::from(len));
+                        });
+                    }
                     set_in_frame_parity(r, ep_num, frame);
                     // The host can still poll in the rest of the frame. If it collected the packet
                     // meanwhile, it did so in this frame, which `write_iso_packet` takes as its poll
@@ -267,30 +321,7 @@ where
                     return false;
                 }
 
-                // The host can still poll in the rest of the frame, and the core can be sending the
-                // packet right now. Set NAK and wait until it is effective: then the core is done with
-                // the endpoint, and EPENA tells whether it sent the packet.
-                ctl.modify(|w| w.set_snak(true));
-                if !wait_for(|| r.diepint(ep_num).read().inepne()) {
-                    warn!("timeout during the wait for inepne on in ep={}", ep_num);
-                }
-                if !ctl.read().epena() {
-                    // Collected after all. The transfer complete interrupt reports it.
-                    return false;
-                }
-
-                // Disable the endpoint, then discard the packet.
-                ctl.modify(|w| {
-                    w.set_snak(true);
-                    w.set_epdis(true);
-                });
-                if !wait_for(|| r.diepint(ep_num).read().epdisd()) {
-                    warn!("timeout during the wait for epdisd on in ep={}", ep_num);
-                }
-                r.diepint(ep_num).write(|w| w.set_epdisd(true));
-                flush_tx_fifo(r, ctl.read().txfnum());
-                ep.iso_in_missed.store(true, Ordering::Release);
-                true
+                discard_iso_in(r, ep, ep_num)
             });
 
             if discarded {
@@ -329,6 +360,189 @@ where
             });
         }
     }
+}
+
+/// How many packets of the armed isochronous IN transfer the core has sent.
+fn iso_in_sent(r: Otg, ep: &EpState, index: usize) -> u16 {
+    let mps = ep.max_packet_size(Direction::In).max(1);
+    let packets = ep.iso_in_len.load(Ordering::Relaxed).div_ceil(mps).max(1);
+    // The core counts a packet when it takes it out of the FIFO to send it.
+    packets.saturating_sub(r.dieptsiz(index).read().pktcnt())
+}
+
+/// Takes the armed isochronous IN transfer back, and notes how many packets the host collected.
+/// Returns false if it collected all of them after all.
+///
+/// Call with [`State::mutex`] held.
+fn discard_iso_in(r: Otg, ep: &EpState, index: usize) -> bool {
+    let ctl = r.diepctl(index);
+    // The host can still poll in the rest of the frame, and the core can be sending the
+    // packet right now. Set NAK and wait until it is effective: then the core is done with
+    // the endpoint, and EPENA tells whether it sent the packet.
+    ctl.modify(|w| w.set_snak(true));
+    if !wait_for(|| r.diepint(index).read().inepne()) {
+        warn!("timeout during the wait for inepne on in ep={}", index);
+    }
+    if !ctl.read().epena() {
+        // Collected after all. The transfer complete interrupt reports it.
+        return false;
+    }
+
+    let sent = iso_in_sent(r, ep, index);
+
+    // Disable the endpoint, then discard the packets.
+    ctl.modify(|w| {
+        w.set_snak(true);
+        w.set_epdis(true);
+    });
+    if !wait_for(|| r.diepint(index).read().epdisd()) {
+        warn!("timeout during the wait for epdisd on in ep={}", index);
+    }
+    r.diepint(index).write(|w| w.set_epdisd(true));
+    flush_tx_fifo(r, ctl.read().txfnum());
+    ep.iso_in_sent.store(sent, Ordering::Relaxed);
+    ep.iso_in_missed.store(true, Ordering::Release);
+    true
+}
+
+/// GHWCFG2.OTG_ARCH: the core has an internal DMA.
+const GHWCFG2_OTG_ARCH_INTERNAL_DMA: u32 = 2;
+/// GAHBCFG.HBSTLEN: INCR4 bursts, as ST's HAL uses.
+const HBSTLEN_INCR4: u8 = 0b0011;
+
+/// DOEPINT/DIEPINT.AHBERR: the core's DMA got a bus error.
+const EPINT_AHBERR: u32 = 1 << 2;
+/// DOEPINT.STPKTRX: the core received a SETUP packet. The STUP interrupt follows once the host
+/// starts the next stage. Cores from 3.00a.
+const DOEPINT_STPKTRX: u32 = 1 << 15;
+
+/// Room after EP0 OUT's data area for the SETUP packets the core writes while it waits for one:
+/// up to three of 8 bytes, see `DOEPTSIZ0.STUPCNT`.
+const EP0_SETUP_AREA: usize = dcache::LINE;
+
+/// Handles the interrupts of an OUT endpoint in DMA mode, where the core writes what it receives
+/// to the endpoint's buffer itself. `ints` is what [`on_interrupt`] read and cleared.
+fn on_out_dma_interrupt<M: SharedRawMutex>(r: Otg, state: &State<'_, M>, ep_num: usize, ints: regs::Doepint) {
+    let ep = &state.ep_states[ep_num];
+    if ints.0 & EPINT_AHBERR != 0 {
+        error!("DMA bus error on out ep={}", ep_num);
+    }
+    let setup = ep_num == 0 && (ints.stup() || ints.0 & DOEPINT_STPKTRX != 0);
+
+    if ints.xfrc() && !setup {
+        let len = ep.out_dma_len.load(Ordering::Relaxed) - r.doeptsiz(ep_num).read().xfrsiz();
+        if ep.out_size.load(Ordering::Acquire) == EP_OUT_BUFFER_EMPTY {
+            ep.out_read.store(0, Ordering::Relaxed);
+            ep.out_size.store(len as u16, Ordering::Release);
+        } else {
+            error!("ep_out buffer overflow index={}", ep_num);
+        }
+        ep.out_armed.store(false, Ordering::Release);
+
+        if ep_num == 0 {
+            // The core writes a SETUP to memory only while EP0 OUT is enabled, and the software
+            // may not have read the data in the buffer yet. Enable EP0 OUT for SETUPs into the
+            // area after the data, and keep NAK set for data until the control pipe arms it.
+            state.mutex.lock(|| {
+                arm_out_regs(r, ep, 0, true, 0, 1, false);
+            });
+        }
+    }
+
+    if setup {
+        // Discard the data of an IN stage that the SETUP abandons.
+        if r.dieptsiz(0).read().pktcnt() != 0 {
+            flush_tx_fifo(r, 0);
+        }
+
+        // The core writes each SETUP 8 bytes after the one before, and leaves DOEPDMA after the
+        // last one. Each starts on a word.
+        // SAFETY: written before the driver started, read-only since.
+        let (base, cap) = unsafe { (*ep.out_buffer.get() as usize, *ep.out_buffer_cap.get()) };
+        let addr = (r.doepdma(0).read() as usize).wrapping_sub(8);
+        if addr >= base && addr + 8 <= base + cap + EP0_SETUP_AREA {
+            let ptr = addr as *const u32;
+            dcache::invalidate(ptr as *const u8, 8);
+            // SAFETY: inside EP0 OUT's buffer, which only the core writes.
+            let data = unsafe { [ptr.read_volatile(), ptr.add(1).read_volatile()] };
+            state.cp_state.setup_data[0].store(data[0], Ordering::Relaxed);
+            state.cp_state.setup_data[1].store(data[1], Ordering::Relaxed);
+        } else {
+            error!("SETUP outside of the EP0 buffer: {:08x}", addr);
+        }
+
+        // As in the other mode, a SETUP aborts the control stage as soon as it is received, and
+        // is handed to the software at STUP.
+        state.cp_state.setup_pending.store(true, Ordering::Release);
+        if ints.stup() {
+            state.cp_state.setup_ready.store(true, Ordering::Release);
+            // Keep EP0 OUT ready for the next SETUP, into the same area, until `poll_setup` arms it.
+            state.mutex.lock(|| {
+                if r.doepctl(0).read().epena() {
+                    r.doepdma(0).write_value(base as u32 + cap as u32);
+                    r.doeptsiz(0).modify(|w| w.set_rxdpid_stupcnt(3));
+                } else {
+                    arm_out_regs(r, ep, 0, true, 0, 1, false);
+                }
+            });
+        }
+    }
+}
+
+/// Arms OUT endpoint `index` for a transfer of `packets` packets, `len` bytes, and enables it.
+/// Clears NAK if `cnak`. In DMA mode, the core writes to the endpoint's buffer, or for EP0 with
+/// `setup_area`, to the area after it.
+///
+/// Call with [`State::mutex`] held.
+fn arm_out_regs(r: Otg, ep: &EpState, index: usize, dma: bool, len: u32, packets: u16, cnak: bool) {
+    if dma {
+        // SAFETY: written before the driver started, read-only since.
+        let (base, cap) = unsafe { (*ep.out_buffer.get() as usize, *ep.out_buffer_cap.get()) };
+        let setup_area = index == 0 && !cnak;
+        if setup_area {
+            // Only for SETUPs. The size of the transfer that just completed stays for its reader.
+            r.doepdma(index).write_value((base + cap) as u32);
+        } else {
+            r.doepdma(index).write_value(base as u32);
+            ep.out_dma_addr.store(base as u32, Ordering::Relaxed);
+            ep.out_dma_len.store(len, Ordering::Relaxed);
+            ep.out_armed.store(true, Ordering::Release);
+        }
+    }
+    r.doeptsiz(index).modify(|w| {
+        w.set_xfrsiz(len);
+        w.set_pktcnt(packets);
+        if index == 0 {
+            w.set_rxdpid_stupcnt(3);
+        }
+    });
+    r.doepctl(index).modify(|w| {
+        w.set_epena(true);
+        if cnak {
+            w.set_cnak(true);
+        } else {
+            w.set_snak(true);
+        }
+    });
+}
+
+/// Arms OUT endpoint `index`, not EP0, in DMA mode for a transfer of `packets` packets, `len`
+/// bytes, to `addr`, and enables it.
+///
+/// Call with [`State::mutex`] held.
+fn arm_out_dma_at(r: Otg, ep: &EpState, index: usize, addr: usize, len: u32, packets: u16) {
+    r.doepdma(index).write_value(addr as u32);
+    ep.out_dma_addr.store(addr as u32, Ordering::Relaxed);
+    ep.out_dma_len.store(len, Ordering::Relaxed);
+    ep.out_armed.store(true, Ordering::Release);
+    r.doeptsiz(index).modify(|w| {
+        w.set_xfrsiz(len);
+        w.set_pktcnt(packets);
+    });
+    r.doepctl(index).modify(|w| {
+        w.set_epena(true);
+        w.set_cnak(true);
+    });
 }
 
 /// Reads a received packet from the RX FIFO into `buf`.
@@ -391,6 +605,11 @@ impl PhyType {
 /// Indicates that [State::ep_out_buffers] is empty.
 const EP_OUT_BUFFER_EMPTY: u16 = u16::MAX;
 
+/// How often an isochronous IN packet the host did not collect is armed again, for another poll.
+/// Some hosts skip polls: the MUSB of an Android tablet one microframe in five, up to four polls
+/// in a row.
+const ISO_IN_RETRIES: u32 = 16;
+
 /// Indicates that a frame number is not known. DSTS.FNSOF has 14 bits.
 const NO_FRAME: u16 = u16::MAX;
 
@@ -401,6 +620,20 @@ struct EpState {
     /// Buffers are ready when associated [State::ep_out_size] != [EP_OUT_BUFFER_EMPTY].
     out_buffer: UnsafeCell<*mut u8>,
     out_size: AtomicU16,
+    /// DMA mode: bytes in `out_buffer`. EP0 OUT has [`EP0_SETUP_AREA`] after them.
+    out_buffer_cap: UnsafeCell<usize>,
+    /// DMA mode: the size of the OUT transfer armed last, and where the core writes it.
+    out_dma_len: AtomicU32,
+    out_dma_addr: AtomicU32,
+    /// DMA mode: the OUT endpoint is armed, and `out_size` doesn't have what it received yet.
+    out_armed: AtomicBool,
+    /// DMA mode: the bytes of `out_buffer[..out_size]` that reads have taken.
+    out_read: AtomicU16,
+    /// DMA mode: the size of the transfers to arm, from the buffer of the last read.
+    out_arm_len: AtomicU32,
+    /// DMA mode: the buffer the core sends IN transfers from, and its size.
+    in_buffer: UnsafeCell<*mut u8>,
+    in_buffer_cap: UnsafeCell<usize>,
     // Written during driver creation and endpoint allocation (before Driver::start), read-only afterward.
     in_alloc: UnsafeCell<Option<EndpointData>>,
     out_alloc: UnsafeCell<Option<EndpointData>>,
@@ -412,15 +645,20 @@ struct EpState {
     /// The max packet size of the IN and OUT endpoints at the speed of the last bus reset.
     in_max_packet_size: AtomicU16,
     out_max_packet_size: AtomicU16,
+    /// The packets per (micro)frame of an isochronous IN endpoint at the speed of the last bus
+    /// reset: more than one for a high-bandwidth endpoint at high speed.
+    in_transactions: AtomicU8,
     /// Set by [`on_interrupt`] when it discards an isochronous IN packet that the host did not
     /// collect in its frame.
     iso_in_missed: AtomicBool,
+    /// How many packets of that transfer the host collected, set before `iso_in_missed`.
+    iso_in_sent: AtomicU16,
     /// The frame the isochronous IN packet is armed for. Until that frame, [`on_interrupt`] leaves
     /// the packet armed.
     iso_in_deadline: AtomicU16,
     /// Remaining moves of the armed packet onto the next frame. No moves left discards the packet.
     iso_in_rearms: AtomicU16,
-    /// `DIEPTSIZ.XFRSIZ` written back when the armed packet moves to the next frame.
+    /// The length of the armed transfer.
     iso_in_len: AtomicU16,
     /// DSTS.FNSOF when an IN transfer last completed.
     in_done_frame: AtomicU16,
@@ -471,8 +709,9 @@ impl OutXfer {
 }
 
 // SAFETY: `out_buffer` access is synchronized via `out_size`, and `out_xfer` access via
-// `State::mutex`. `in_alloc`/`out_alloc` are written only when a driver is created and during
-// endpoint allocation, before the USB stack starts; afterward they are read-only.
+// `State::mutex`. `in_buffer` is only used by the endpoint's single owner. `in_alloc`/`out_alloc`
+// and the buffer pointers and sizes are written only when a driver is created and during endpoint
+// allocation and `Driver::start`, before the USB stack starts; afterward they are read-only.
 unsafe impl Send for EpState {}
 unsafe impl Sync for EpState {}
 
@@ -491,11 +730,27 @@ struct EndpointData {
     max_packet_size: u16,
     /// The max packet size while the bus runs at full speed.
     full_speed_max_packet_size: u16,
+    /// High-bandwidth isochronous IN: more packets per microframe at high speed.
+    additional_transactions: u8,
     fifo_size_words: u16,
     tx_fifo: u8,
 }
 
 impl EndpointData {
+    /// The largest data of a (micro)frame or transfer at either speed: the size of its buffers.
+    fn buffer_size(&self) -> u16 {
+        (self.max_packet_size * (u16::from(self.additional_transactions) + 1)).max(self.full_speed_max_packet_size)
+    }
+
+    /// The packets per (micro)frame of a periodic endpoint at full speed (`true`) or high speed.
+    fn transactions_at(&self, full_speed: bool) -> u8 {
+        if full_speed {
+            1
+        } else {
+            self.additional_transactions + 1
+        }
+    }
+
     /// The max packet size at full speed (`true`) or high speed.
     fn max_packet_size_at(&self, full_speed: bool) -> u16 {
         if full_speed {
@@ -517,6 +772,8 @@ where
     cp_state: &'d ControlPipeSetupState,
     ep_states: &'d [EpState],
     bus_waker: &'d AtomicWaker,
+    /// Set while the core moves the data by DMA.
+    dma: &'d AtomicBool,
     mutex: M,
 }
 
@@ -529,6 +786,7 @@ where
             cp_state: self.cp_state,
             ep_states: self.ep_states,
             bus_waker: self.bus_waker,
+            dma: self.dma,
             mutex: self.mutex.share(),
         }
     }
@@ -651,6 +909,7 @@ where
         }
         self.cp_state.setup_ready.store(false, Ordering::Release);
         self.cp_state.setup_pending.store(false, Ordering::Release);
+        self.dma.store(false, Ordering::Relaxed);
     }
 
     /// # Safety
@@ -672,6 +931,7 @@ where
     cp_state: ControlPipeSetupState,
     ep_states: [EpState; EP_COUNT],
     bus_waker: AtomicWaker,
+    dma: AtomicBool,
     mutex: M,
 }
 
@@ -693,13 +953,23 @@ where
                     out_waker: AtomicWaker::new(),
                     out_buffer: UnsafeCell::new(0 as _),
                     out_size: AtomicU16::new(EP_OUT_BUFFER_EMPTY),
+                    out_buffer_cap: UnsafeCell::new(0),
+                    out_dma_len: AtomicU32::new(0),
+                    out_dma_addr: AtomicU32::new(0),
+                    out_armed: AtomicBool::new(false),
+                    out_read: AtomicU16::new(0),
+                    out_arm_len: AtomicU32::new(0),
+                    in_buffer: UnsafeCell::new(0 as _),
+                    in_buffer_cap: UnsafeCell::new(0),
                     in_alloc: UnsafeCell::new(None),
                     out_alloc: UnsafeCell::new(None),
                     in_enabled: AtomicBool::new(false),
                     out_enabled: AtomicBool::new(false),
                     in_max_packet_size: AtomicU16::new(0),
                     out_max_packet_size: AtomicU16::new(0),
+                    in_transactions: AtomicU8::new(1),
                     iso_in_missed: AtomicBool::new(false),
+                    iso_in_sent: AtomicU16::new(0),
                     iso_in_deadline: AtomicU16::new(0),
                     iso_in_rearms: AtomicU16::new(0),
                     iso_in_len: AtomicU16::new(0),
@@ -709,6 +979,7 @@ where
                 }
             }; EP_COUNT],
             bus_waker: AtomicWaker::new(),
+            dma: AtomicBool::new(false),
             mutex,
         }
     }
@@ -719,6 +990,7 @@ where
             cp_state: &self.cp_state,
             ep_states: self.ep_states.as_slice(),
             bus_waker: &self.bus_waker,
+            dma: &self.dma,
             mutex: self.mutex.share(),
         }
     }
@@ -781,6 +1053,10 @@ where
     config: Config,
     ep_out_buffer: &'d mut [u8],
     ep_out_buffer_offset: usize,
+    /// The memory of the endpoint buffers in DMA mode, see [`Driver::with_dma`].
+    dma_buffer: Option<&'d mut [u8]>,
+    /// The bytes of `dma_buffer` the allocated endpoints need at least.
+    dma_buffer_used: usize,
     instance: OtgInstance<'d, M>,
 }
 
@@ -805,8 +1081,108 @@ where
             config,
             ep_out_buffer,
             ep_out_buffer_offset: 0,
+            dma_buffer: None,
+            dma_buffer_used: 0,
             instance,
         }
+    }
+
+    /// Moves the data by DMA, if the core has an internal DMA (high-speed cores usually do), in
+    /// buffer DMA mode. Without one, the CPU moves the data through the FIFOs as without this.
+    ///
+    /// The core's DMA reads and writes `buffer`, and the rings of
+    /// [`into_reader`](embassy_usb_driver::EndpointOut::into_reader) and
+    /// [`into_writer`](embassy_usb_driver::EndpointIn::into_writer). Each endpoint, of either
+    /// direction, gets a buffer of its max packet size, times the packets per microframe of a
+    /// high-bandwidth endpoint, from `buffer`, rounded up to 32 bytes, and EP0 OUT 32 bytes more
+    /// for SETUP packets. The rest goes to the bulk endpoints in equal shares of whole packets: a
+    /// bulk transfer takes one interrupt per buffer full, instead of one per packet, so a few
+    /// packets each are worth it. The buffers are aligned to 32 bytes, so the bytes of `buffer`
+    /// before a 32-byte boundary go unused. `ep_out_buffer` is not used then; it can be empty.
+    ///
+    /// `buffer` and the rings must be in memory the core's DMA can reach: not in the DTCM of an STM32F7 or
+    /// STM32H7, for example. On Cortex-M cores with a data cache, the driver cleans and
+    /// invalidates the cache lines of the buffers around each transfer.
+    pub fn with_dma(mut self, buffer: &'d mut [u8]) -> Self {
+        self.dma_buffer = Some(buffer);
+        self
+    }
+
+    /// The bytes of the DMA buffer of an endpoint of `buffer_size` max packet size before the
+    /// bulk endpoints get their share of the rest.
+    fn dma_region_size(dir: Direction, index: usize, buffer_size: u16) -> usize {
+        let size = usize::from(buffer_size).max(1).next_multiple_of(dcache::LINE);
+        if dir == Direction::Out && index == 0 {
+            size + EP0_SETUP_AREA
+        } else {
+            size
+        }
+    }
+
+    /// Hands out the DMA buffer to the allocated endpoints, see [`Driver::with_dma`].
+    fn layout_dma_buffers(&mut self) {
+        let Some(buffer) = self.dma_buffer.take() else {
+            return;
+        };
+        let st = &self.instance.state;
+        let skip = buffer.as_ptr().align_offset(dcache::LINE).min(buffer.len());
+        let buffer = &mut buffer[skip..];
+        // The CPU may have written it, to clear it for example: no dirty line may be evicted over
+        // what the core writes.
+        dcache::clean(buffer.as_ptr(), buffer.len());
+        dcache::invalidate(buffer.as_ptr(), buffer.len());
+
+        let eps = || {
+            (0..st.endpoint_count()).flat_map(|index| {
+                [Direction::Out, Direction::In]
+                    .into_iter()
+                    .filter_map(move |dir| st.ep_alloc_get(dir, index).map(|ep| (index, dir, *ep)))
+            })
+        };
+        let buffer_size = |ep: &EndpointData| ep.buffer_size();
+        let is_bulk = |index: usize, ep: &EndpointData| index != 0 && ep.ep_type == EndpointType::Bulk;
+
+        let used: usize = eps()
+            .map(|(index, dir, ep)| Self::dma_region_size(dir, index, buffer_size(&ep)))
+            .sum();
+        let bulk = eps().filter(|(index, _, ep)| is_bulk(*index, ep)).count();
+        let share = buffer.len().saturating_sub(used) / bulk.max(1);
+
+        let mut offset = 0;
+        for (index, dir, ep) in eps() {
+            let size = Self::dma_region_size(dir, index, buffer_size(&ep));
+            let unit = usize::from(buffer_size(&ep)).max(1).next_multiple_of(dcache::LINE);
+            let extra = if is_bulk(index, &ep) { share / unit * unit } else { 0 };
+            let ptr = buffer[offset..].as_mut_ptr();
+            let ep_state = &st.ep_states[index];
+            // SAFETY: the driver has not started, so nothing else uses these.
+            unsafe {
+                match dir {
+                    Direction::Out => {
+                        let setup_area = if index == 0 { EP0_SETUP_AREA } else { 0 };
+                        *ep_state.out_buffer.get() = ptr;
+                        *ep_state.out_buffer_cap.get() = size - setup_area + extra;
+                    }
+                    Direction::In => {
+                        *ep_state.in_buffer.get() = ptr;
+                        *ep_state.in_buffer_cap.get() = size + extra;
+                    }
+                }
+            }
+            offset += size + extra;
+        }
+        trace!("DMA buffers: {} of {} bytes", offset, buffer.len());
+        self.dma_buffer = Some(buffer);
+    }
+
+    /// FIFO words that the endpoints can have. In DMA mode, the core keeps the DMA state of the
+    /// endpoints at the end of the FIFO RAM: a word per endpoint and direction.
+    fn fifo_words(&self) -> u16 {
+        let reserved = match self.dma_buffer {
+            Some(_) => 2 * self.instance.state.endpoint_count() as u16,
+            None => 0,
+        };
+        self.instance.fifo_depth_words.saturating_sub(reserved)
     }
 
     /// FIFO words for the allocated endpoints, and `new` (direction, type, FIFO words) about to be allocated.
@@ -827,6 +1203,7 @@ where
         ep_addr: Option<EndpointAddress>,
         max_packet_size: u16,
         full_speed_max_packet_size: u16,
+        additional_transactions: u8,
         interval: EndpointInterval,
     ) -> Result<Endpoint<'d, D, M>, EndpointAllocError> {
         trace!(
@@ -838,10 +1215,22 @@ where
             D::dir()
         );
 
-        // The packet memory holds the largest packet at either speed.
-        let buffer_size = max_packet_size.max(full_speed_max_packet_size);
+        // High-bandwidth: isochronous IN endpoints at high speed, up to three packets per
+        // microframe, the core sending them in one transfer.
+        if additional_transactions > 0
+            && (additional_transactions > 2
+                || ep_type != EndpointType::Isochronous
+                || D::dir() != Direction::In
+                || !self.instance.phy_type.high_speed())
+        {
+            error!("Additional transactions only for isochronous IN endpoints at high speed, at most 2");
+            return Err(EndpointAllocError);
+        }
 
-        if D::dir() == Direction::Out {
+        // The packet memory holds the largest data of a (micro)frame at either speed.
+        let buffer_size = (max_packet_size * (u16::from(additional_transactions) + 1)).max(full_speed_max_packet_size);
+
+        if D::dir() == Direction::Out && self.dma_buffer.is_none() {
             if self.ep_out_buffer_offset + buffer_size as usize > self.ep_out_buffer.len() {
                 error!("Not enough endpoint out buffer capacity");
                 return Err(EndpointAllocError);
@@ -854,7 +1243,7 @@ where
             Direction::In => u16::max((buffer_size + 3) / 4, 16),
         };
 
-        if self.needed_fifo_words(Some((D::dir(), ep_type, fifo_size_words))) > self.instance.fifo_depth_words {
+        if self.needed_fifo_words(Some((D::dir(), ep_type, fifo_size_words))) > self.fifo_words() {
             error!("Not enough FIFO capacity");
             return Err(EndpointAllocError);
         }
@@ -897,6 +1286,15 @@ where
             }
         };
 
+        if let Some(buffer) = &self.dma_buffer {
+            let capacity = buffer.len() - buffer.as_ptr().align_offset(dcache::LINE).min(buffer.len());
+            let size = Self::dma_region_size(dir, index, buffer_size);
+            if self.dma_buffer_used + size > capacity {
+                error!("Not enough DMA buffer capacity");
+                return Err(EndpointAllocError);
+            }
+        }
+
         let tx_fifo = if dir == Direction::In {
             match st.alloc_tx_fifo(index, tx_fifo_count) {
                 Some(fifo) => fifo,
@@ -909,6 +1307,10 @@ where
             0
         };
 
+        if self.dma_buffer.is_some() {
+            self.dma_buffer_used += Self::dma_region_size(dir, index, buffer_size);
+        }
+
         unsafe {
             st.alloc_slot_write(
                 dir,
@@ -917,6 +1319,7 @@ where
                     ep_type,
                     max_packet_size,
                     full_speed_max_packet_size,
+                    additional_transactions,
                     fifo_size_words,
                     tx_fifo,
                 },
@@ -927,7 +1330,12 @@ where
 
         let ep_state = &self.instance.state.ep_states[index];
         ep_state.set_max_packet_size(dir, max_packet_size);
-        if D::dir() == Direction::Out {
+        if dir == Direction::In {
+            ep_state
+                .in_transactions
+                .store(additional_transactions + 1, Ordering::Relaxed);
+        }
+        if D::dir() == Direction::Out && self.dma_buffer.is_none() {
             // Buffer capacity check was done above, now allocation cannot fail
             unsafe {
                 *ep_state.out_buffer.get() = self.ep_out_buffer.as_mut_ptr().offset(self.ep_out_buffer_offset as _);
@@ -942,12 +1350,14 @@ where
             interval,
         );
         info.full_speed_max_packet_size = full_speed_max_packet_size;
+        info.additional_transactions = additional_transactions;
 
         Ok(Endpoint {
             _phantom: PhantomData,
             regs: self.instance.regs,
             mutex: self.instance.state.mutex.share(),
             state: ep_state,
+            dma: self.instance.state.dma,
             info,
         })
     }
@@ -975,6 +1385,7 @@ where
             config.addr,
             config.max_packet_size,
             config.full_speed_max_packet_size,
+            config.additional_transactions,
             config.interval,
         )
     }
@@ -985,6 +1396,7 @@ where
             config.addr,
             config.max_packet_size,
             config.full_speed_max_packet_size,
+            config.additional_transactions,
             config.interval,
         )
     }
@@ -996,6 +1408,7 @@ where
                 None,
                 control_max_packet_size,
                 control_max_packet_size,
+                0,
                 EndpointInterval::NONE,
             )
             .unwrap();
@@ -1005,6 +1418,7 @@ where
                 None,
                 control_max_packet_size,
                 control_max_packet_size,
+                0,
                 EndpointInterval::NONE,
             )
             .unwrap();
@@ -1012,6 +1426,7 @@ where
         assert_eq!(ep_in.info.addr.index(), 0);
 
         trace!("start");
+        self.layout_dma_buffers();
 
         let regs = self.instance.regs;
         let setup_state = self.instance.state.cp_state;
@@ -1027,6 +1442,7 @@ where
         };
         Bus {
             config: self.config,
+            dma: self.dma_buffer.is_some(),
             inited: false,
             instance: self.instance,
             control,
@@ -1114,6 +1530,22 @@ fn abort_in_endpoint(regs: Otg, index: usize) {
         warn!("timeout during the wait for epdisd on in ep={}", index);
     }
     int.write(|w| w.set_epdisd(true));
+}
+
+/// The number of the current frame, from DSTS: 11 bits, in milliseconds. At high speed, DSTS
+/// counts microframes. `None` unless `enabled`: the core may not be clocked before the bus is
+/// enabled, and on some chips (STM32N6) reading it then stalls the bus.
+fn frame_number(regs: Otg, enabled: bool) -> Option<u16> {
+    if !enabled {
+        return None;
+    }
+    let dsts = regs.dsts().read();
+    let number = if dsts.enumspd() == vals::Dspd::HIGH_SPEED {
+        dsts.fnsof() >> 3
+    } else {
+        dsts.fnsof()
+    };
+    Some(number & 0x7FF)
 }
 
 /// Sets `SODDFRM` when `frame` is odd, and `SD0PID` when `frame` is even.
@@ -1278,6 +1710,8 @@ where
     M: SharedRawMutex,
 {
     config: Config,
+    /// Whether [`Driver::with_dma`] set up DMA buffers.
+    dma: bool,
     instance: OtgInstance<'d, M>,
     inited: bool,
     control: ControlPipe<'d, M>,
@@ -1409,7 +1843,7 @@ where
             w.set_wuim(true);
             w.set_iepint(true);
             w.set_oepint(true);
-            w.set_rxflvlm(true);
+            w.set_rxflvlm(!self.instance.state.dma.load(Ordering::Relaxed));
             w.set_srqim(true);
             w.set_otgint(true);
             w.set_iisoixfrm(true);
@@ -1601,14 +2035,23 @@ where
             }
         });
 
+        let has_dma = (r.hwcfg2().read().0 >> 3) & 0b11 == GHWCFG2_OTG_ARCH_INTERNAL_DMA;
+        if self.dma && !has_dma {
+            warn!("The core has no internal DMA: the CPU moves the data");
+        }
+        let dma = self.dma && has_dma;
+        self.instance.state.dma.store(dma, Ordering::Relaxed);
+
         // Unmask transfer complete EP interrupt
         r.diepmsk().write(|w| {
             w.set_xfrcm(true);
         });
 
-        // Unmask SETUP received EP interrupt
+        // Unmask SETUP received EP interrupt. In DMA mode, an OUT transfer completes with its
+        // interrupt too, instead of with an entry in the RX FIFO.
         r.doepmsk().write(|w| {
             w.set_stupm(true);
+            w.set_xfrcm(dma);
         });
 
         // Unmask and clear core interrupts
@@ -1618,6 +2061,10 @@ where
         // Unmask global interrupt
         r.gahbcfg().write(|w| {
             w.set_gint(true); // unmask global interrupt
+            if dma {
+                w.set_hbstlen(HBSTLEN_INCR4);
+                w.set_dmaen(true);
+            }
         });
 
         // Connect
@@ -1640,6 +2087,15 @@ where
 
             regs.grxfsiz().modify(|w| w.set_rxfd(rx_fifo_size_words));
 
+            // In DMA mode, the core keeps the DMA state of the endpoints at the end of the FIFO
+            // RAM, from GDFIFOCFG.EPINFOBASE on. Cores before 2.91a don't have GDFIFOCFG: it reads 0.
+            let epinfo_base = (regs.gdfifocfg().read() >> 16) as u16;
+            let fifo_depth_words = if st.dma.load(Ordering::Relaxed) && epinfo_base != 0 {
+                epinfo_base.min(self.instance.fifo_depth_words)
+            } else {
+                self.instance.fifo_depth_words
+            };
+
             // Share the FIFO space that no endpoint uses between the bulk IN endpoints, so that
             // `write_transfer` can queue several packets.
             let is_bulk_in = |ep: &EndpointData| ep.ep_type == EndpointType::Bulk;
@@ -1647,7 +2103,7 @@ where
                 .filter_map(|i| st.ep_alloc_get(Direction::In, i))
                 .filter(|ep| is_bulk_in(ep))
                 .count() as u16;
-            let spare_words = self.instance.fifo_depth_words - rx_fifo_size_words - st.ep_fifo_size_in();
+            let spare_words = fifo_depth_words.saturating_sub(rx_fifo_size_words + st.ep_fifo_size_in());
 
             // Configure TX (USB in direction) fifo size for each endpoint
             let mut fifo_top = rx_fifo_size_words;
@@ -1680,7 +2136,7 @@ where
             }
 
             assert!(
-                fifo_top <= self.instance.fifo_depth_words,
+                fifo_top <= fifo_depth_words,
                 "FIFO allocations exceeded maximum capacity"
             );
 
@@ -1701,6 +2157,9 @@ where
             if let Some(ep) = st.ep_alloc_get(Direction::In, index) {
                 let max_packet_size = ep.max_packet_size_at(full_speed);
                 ep_state.set_max_packet_size(Direction::In, max_packet_size);
+                ep_state
+                    .in_transactions
+                    .store(ep.transactions_at(full_speed), Ordering::Relaxed);
                 st.mutex
                     .lock(|| regs.diepctl(index).modify(|w| w.set_mpsiz(max_packet_size)));
             }
@@ -1728,6 +2187,7 @@ where
         st.cp_state.setup_pending.store(false, Ordering::Release);
         for ep in st.ep_states {
             ep.out_size.store(EP_OUT_BUFFER_EMPTY, Ordering::Release);
+            ep.out_armed.store(false, Ordering::Release);
         }
 
         // Configure IN endpoints
@@ -1775,19 +2235,13 @@ where
                         }
                     });
 
-                    regs.doeptsiz(index).modify(|w| {
-                        w.set_xfrsiz(max_packet_size as _);
-                        if index == 0 {
-                            w.set_rxdpid_stupcnt(3);
-                        } else {
-                            w.set_pktcnt(1);
-                        }
-                    });
-
                     if index == 0 {
-                        regs.doepctl(index).modify(|w| {
-                            w.set_epena(true);
-                            w.set_cnak(true);
+                        let dma = st.dma.load(Ordering::Relaxed);
+                        arm_out_regs(regs, &st.ep_states[0], 0, dma, max_packet_size.into(), 1, true);
+                    } else {
+                        regs.doeptsiz(index).modify(|w| {
+                            w.set_xfrsiz(max_packet_size as _);
+                            w.set_pktcnt(1);
                         });
                     }
                 });
@@ -1834,6 +2288,7 @@ where
 
             st.ep_states[i].in_enabled.store(false, Ordering::Release);
             st.ep_states[i].out_enabled.store(false, Ordering::Release);
+            st.ep_states[i].out_armed.store(false, Ordering::Release);
             // Wake the futures that wait on these endpoints, so that they report `Disabled`.
             st.ep_states[i].in_waker.wake();
             st.ep_states[i].out_waker.wake();
@@ -1859,6 +2314,7 @@ where
             for ep in self.instance.state.ep_states {
                 ep.in_enabled.store(false, Ordering::Release);
                 ep.out_enabled.store(false, Ordering::Release);
+                ep.out_armed.store(false, Ordering::Release);
                 // Wake the futures that wait on these endpoints, so that they report `Disabled`.
                 // If the software does not wake them, they wait for data that cannot come.
                 ep.in_waker.wake();
@@ -1957,13 +2413,18 @@ where
                 // Cancel a transfer that is active. This step is not in the critical section
                 // below, because the interrupt handler must run for the global OUT NAK to
                 // become effective. Refer to [`abort_out_endpoint`].
-                if !enabled && regs.doepctl(ep_addr.index()).read().epena() {
+                // Also when it's enabled again without a disable: it is armed anew below.
+                let restart = !enabled || ep_addr.index() != 0;
+                if restart && regs.doepctl(ep_addr.index()).read().epena() {
                     abort_out_endpoint(regs, ep_addr.index());
+                }
+                if restart {
+                    st.ep_states[ep_addr.index()].out_armed.store(false, Ordering::Release);
                 }
 
                 st.mutex.lock(|| {
-                    // Drop a packet received before the endpoint was disabled.
-                    if !enabled {
+                    // Drop a packet received before.
+                    if restart {
                         st.ep_states[ep_addr.index()]
                             .out_size
                             .store(EP_OUT_BUFFER_EMPTY, Ordering::Release);
@@ -1982,15 +2443,10 @@ where
                     // Without this, the endpoint stays idle after reconnect and silently drops data.
                     if enabled && ep_addr.index() != 0 {
                         if st.ep_alloc_get(Direction::Out, ep_addr.index()).is_some() {
-                            let max_packet_size = st.ep_states[ep_addr.index()].max_packet_size(Direction::Out);
-                            regs.doeptsiz(ep_addr.index()).modify(|w| {
-                                w.set_xfrsiz(max_packet_size as _);
-                                w.set_pktcnt(1);
-                            });
-                            regs.doepctl(ep_addr.index()).modify(|w| {
-                                w.set_cnak(true);
-                                w.set_epena(true);
-                            });
+                            let ep_state = &st.ep_states[ep_addr.index()];
+                            let max_packet_size = ep_state.max_packet_size(Direction::Out);
+                            let dma = st.dma.load(Ordering::Relaxed);
+                            arm_out_regs(regs, ep_state, ep_addr.index(), dma, max_packet_size.into(), 1, true);
                         }
                     }
                 });
@@ -2121,6 +2577,8 @@ where
     regs: Otg,
     info: EndpointInfo,
     state: &'d EpState,
+    /// See [`State::dma`].
+    dma: &'d AtomicBool,
     mutex: M,
 }
 
@@ -2131,6 +2589,7 @@ where
     fn info(&self) -> EndpointInfo {
         let mut info = self.info;
         info.max_packet_size = self.max_packet_size();
+        info.additional_transactions = self.state.in_transactions.load(Ordering::Relaxed) - 1;
         info
     }
 
@@ -2149,6 +2608,10 @@ where
 
     fn is_enabled(&self) -> bool {
         self.state.in_enabled.load(Ordering::Acquire)
+    }
+
+    fn frame_number(&self) -> Option<u16> {
+        frame_number(self.regs, self.is_enabled())
     }
 
     async fn set_stalled(&mut self, stalled: bool) {
@@ -2194,6 +2657,10 @@ where
         self.state.out_enabled.load(Ordering::Acquire)
     }
 
+    fn frame_number(&self) -> Option<u16> {
+        frame_number(self.regs, self.is_enabled())
+    }
+
     async fn set_stalled(&mut self, stalled: bool) {
         set_endpoint_stalled(
             self.regs,
@@ -2217,6 +2684,11 @@ where
     /// The max packet size at the speed of the last bus reset.
     fn max_packet_size(&self) -> u16 {
         self.state.max_packet_size(self.info.addr.direction())
+    }
+
+    /// Whether the core moves the data by DMA.
+    fn dma(&self) -> bool {
+        self.dma.load(Ordering::Relaxed)
     }
 
     /// Returns the largest transfer, in whole max-size packets, that the core can do at once.
@@ -2268,6 +2740,11 @@ where
 
                 // SAFETY: exclusive access ensured by `out_size` atomic variable
                 let data = unsafe { core::slice::from_raw_parts(*self.state.out_buffer.get(), len as usize) };
+                if self.dma() {
+                    // The core wrote it, past the data cache. Only the core writes to this buffer,
+                    // so its lines have nothing to write back.
+                    dcache::invalidate(data.as_ptr(), data.len());
+                }
                 buf[..len as usize].copy_from_slice(data);
 
                 // Release buffer
@@ -2285,6 +2762,24 @@ where
     fn arm_out(&self, packets: u16) {
         let index = self.info.addr.index();
         self.mutex.lock(|| {
+            if self.dma() {
+                if self.info.ep_type == EndpointType::Isochronous {
+                    // As below, before the endpoint is enabled: the core takes a packet as soon
+                    // as it is.
+                    let frame_is_odd = self.regs.dsts().read().fnsof() & 0x01 == 1;
+                    self.regs.doepctl(index).modify(|r| {
+                        if frame_is_odd {
+                            r.set_sd0pid_sevnfrm(true);
+                        } else {
+                            r.set_soddfrm(true);
+                        }
+                    });
+                }
+                let len = u32::from(self.max_packet_size()) * u32::from(packets);
+                arm_out_regs(self.regs, self.state, index, true, len, packets, true);
+                return;
+            }
+
             self.regs.doeptsiz(index).modify(|w| {
                 w.set_xfrsiz(u32::from(self.max_packet_size()) * u32::from(packets));
                 w.set_pktcnt(packets);
@@ -2354,6 +2849,103 @@ where
     }
 }
 
+impl<'d, M> Endpoint<'d, Out, M>
+where
+    M: SharedRawMutex,
+{
+    /// [`read_transfer`](EndpointOut::read_transfer) in DMA mode, for endpoints other than EP0.
+    ///
+    /// The endpoint is armed for as much as the buffer of the last read takes, up to what its own
+    /// buffer holds, so the core receives a whole transfer of that size without the software. The
+    /// part of a transfer that doesn't fit in `buf` stays for the next read, as it does when the
+    /// CPU reads the packets. A transfer bigger than `buf` must not be armed while nothing came:
+    /// if the host's transfer ends at a packet boundary without a ZLP, the core would wait for more.
+    async fn read_transfer_dma(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError> {
+        // Before any register: the core's clock may be off while the bus is disabled.
+        if !self.state.out_enabled.load(Ordering::Acquire) {
+            return Err(EndpointError::Disabled);
+        }
+        let max_packet_size = usize::from(self.max_packet_size());
+        let index = self.info.addr.index();
+        // SAFETY: written before the driver started, read-only since.
+        let (data, cap) = unsafe { (*self.state.out_buffer.get(), *self.state.out_buffer_cap.get()) };
+        // `out_size` is a u16, with `EP_OUT_BUFFER_EMPTY` reserved.
+        let cap = min(min(cap, self.max_transfer_len()), usize::from(EP_OUT_BUFFER_EMPTY - 1));
+        let arm_len = (min(cap, buf.len()) / max_packet_size).max(1) * max_packet_size;
+        self.state.out_arm_len.store(arm_len as u32, Ordering::Relaxed);
+
+        if self.state.out_size.load(Ordering::Acquire) == EP_OUT_BUFFER_EMPTY
+            && self.state.out_dma_len.load(Ordering::Relaxed) as usize > arm_len
+            && self.regs.doepctl(index).read().epena()
+        {
+            abort_out_endpoint(self.regs, index);
+            self.state.out_armed.store(false, Ordering::Release);
+            if self.state.out_size.load(Ordering::Acquire) == EP_OUT_BUFFER_EMPTY {
+                let armed = self.state.out_dma_len.load(Ordering::Relaxed);
+                let received = armed - self.regs.doeptsiz(index).read().xfrsiz();
+                if received == 0 {
+                    self.arm_out((arm_len / max_packet_size) as u16);
+                } else {
+                    // Whole packets of a transfer that goes on.
+                    self.state.out_dma_len.store(received, Ordering::Relaxed);
+                    self.state.out_read.store(0, Ordering::Relaxed);
+                    self.state.out_size.store(received as u16, Ordering::Release);
+                }
+            }
+        }
+
+        let mut n = 0;
+        loop {
+            let len = poll_fn(|cx| {
+                self.state.out_waker.register(cx.waker());
+                if !self.state.out_enabled.load(Ordering::Acquire) {
+                    return Poll::Ready(Err(EndpointError::Disabled));
+                }
+                match self.state.out_size.load(Ordering::Acquire) {
+                    EP_OUT_BUFFER_EMPTY => Poll::Pending,
+                    len => Poll::Ready(Ok(usize::from(len))),
+                }
+            })
+            .await?;
+
+            let pos = usize::from(self.state.out_read.load(Ordering::Relaxed));
+            if pos == 0 {
+                // The core wrote it, past the data cache. Only the core writes to this buffer, so
+                // its lines have nothing to write back.
+                dcache::invalidate(data, len);
+            }
+            if self.info.ep_type == EndpointType::Isochronous && len > buf.len() {
+                return Err(EndpointError::BufferOverflow);
+            }
+            let take = min(len - pos, buf.len() - n);
+            // SAFETY: the core is done with `data[..len]` until the endpoint is armed again.
+            buf[n..][..take].copy_from_slice(unsafe { core::slice::from_raw_parts(data.add(pos), take) });
+            n += take;
+            if pos + take < len {
+                // `buf` is full. The rest is for the next read.
+                self.state.out_read.store((pos + take) as u16, Ordering::Relaxed);
+                return Ok(n);
+            }
+
+            // A short packet, or a ZLP, ends the transfer before what was armed. An isochronous
+            // packet is one per service interval, never merged with the next one.
+            let ended = len < self.state.out_dma_len.load(Ordering::Relaxed) as usize
+                || self.info.ep_type == EndpointType::Isochronous;
+            self.state.out_size.store(EP_OUT_BUFFER_EMPTY, Ordering::Release);
+            let mut arm_len = self.state.out_arm_len.load(Ordering::Relaxed) as usize;
+            if !ended && n < buf.len() {
+                // The transfer goes on: no more than the rest of `buf`, in case it ends there at a
+                // packet boundary, without a ZLP.
+                arm_len = min(arm_len, (buf.len() - n).next_multiple_of(max_packet_size));
+            }
+            self.arm_out((arm_len / max_packet_size) as u16);
+            if ended || n == buf.len() {
+                return Ok(n);
+            }
+        }
+    }
+}
+
 /// Stops an unfinished [`OutXfer`] when dropped, so that the interrupt handler no longer writes
 /// to its buffer.
 struct OutXferGuard<'a, 'd, M: SharedRawMutex>(&'a Endpoint<'d, Out, M>);
@@ -2385,8 +2977,24 @@ impl<'d, M> embassy_usb_driver::EndpointOut for Endpoint<'d, Out, M>
 where
     M: SharedRawMutex,
 {
+    type Reader<'r>
+        = OtgReader<'d, 'r, M>
+    where
+        Self: 'r;
+
+    fn into_reader<'r>(self, ring: &'r mut [u8], max_len: usize) -> Self::Reader<'r>
+    where
+        Self: 'r,
+    {
+        OtgReader::new(self, ring, max_len)
+    }
+
     async fn read_transfer(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError> {
         let max_packet_size = usize::from(self.max_packet_size());
+
+        if self.dma() && self.info.addr.index() != 0 {
+            return self.read_transfer_dma(buf).await;
+        }
 
         // The endpoint is already armed for one packet, by `read_transfer` or when it was enabled.
         let mut n = self.read_packet_inner(buf).await?;
@@ -2402,8 +3010,17 @@ where
         // Receive the whole packets that fit in the rest of `buf` as multi-packet transfers.
         while !ended && buf.len() - n >= max_packet_size {
             let len = min(buf.len() - n, self.max_transfer_len()) / max_packet_size * max_packet_size;
-            let received = self.read_packets(&mut buf[n..][..len]).await?;
-            ended = received < len;
+            let received = if self.dma() {
+                // EP0, a packet at a time into its buffer.
+                self.arm_out((len / max_packet_size) as u16);
+                let received = self.read_packet_inner(&mut buf[n..]).await?;
+                ended = received < len;
+                received
+            } else {
+                let received = self.read_packets(&mut buf[n..][..len]).await?;
+                ended = received < len;
+                received
+            };
             n += received;
         }
         self.arm_out(1);
@@ -2433,10 +3050,12 @@ where
             }
 
             let diepctl = self.regs.diepctl(index).read();
-            let dtxfsts = self.regs.dtxfsts(index).read();
+            // Each register read takes tens of cycles on some chips, so DTXFSTS only for the trace.
             trace!(
                 "write ep={:?}: diepctl {:08x} ftxfsts {:08x}",
-                self.info.addr, diepctl.0, dtxfsts.0
+                self.info.addr,
+                diepctl.0,
+                self.regs.dtxfsts(index).read().0
             );
             if !diepctl.epena() {
                 trace!("write ep={:?} wait for prev: ready", self.info.addr);
@@ -2487,8 +3106,14 @@ where
     fn start_in_transfer(&self, len: usize) {
         let index = self.info.addr.index();
         let packets = len.div_ceil(usize::from(self.max_packet_size())).max(1);
+        // An isochronous IN endpoint sends all of its packets in the (micro)frame.
+        let per_frame = if self.info.ep_type == EndpointType::Isochronous {
+            packets as u8
+        } else {
+            1
+        };
         self.regs.dieptsiz(index).write(|w| {
-            w.set_mcnt(1);
+            w.set_mcnt(per_frame);
             w.set_pktcnt(packets as u16);
             w.set_xfrsiz(len as _);
         });
@@ -2507,11 +3132,20 @@ where
     /// each interval. Once a packet has been collected, that frame is known, and the next packet is
     /// armed for the next poll. Until then, the packet is armed for the next frame, and
     /// [`on_interrupt`] moves it on to each next frame it is not collected in, for one interval.
-    /// A packet the host did not collect in any of these frames is dropped.
+    /// A packet the host did not collect in any of these frames is armed for later ones, and
+    /// dropped after [`ISO_IN_RETRIES`].
     ///
-    /// Returns when the host collected the packet, or when it was dropped.
-    async fn write_iso_packet(&mut self, packet: &[u8]) -> Result<(), EndpointDisabledError> {
+    /// Of a high-bandwidth endpoint's packets, the host may collect only the first ones. The others
+    /// are dropped then: isochronous packets are never sent twice.
+    ///
+    /// Returns when the host collected the packet, or when it was dropped: how many bytes went
+    /// out, or all if none did.
+    async fn write_iso_packet(&mut self, packet: &[u8]) -> Result<usize, EndpointDisabledError> {
         let index = self.info.addr.index();
+        // Before any register: the core's clock may be off while the bus is disabled.
+        if !self.state.in_enabled.load(Ordering::Acquire) {
+            return Err(EndpointDisabledError);
+        }
         let high_speed = self.regs.dsts().read().enumspd() == vals::Dspd::HIGH_SPEED;
         let mask = frame_mask(high_speed);
         let interval = if high_speed {
@@ -2521,10 +3155,25 @@ where
         }
         .clamp(1, u32::from(mask / 2) + 1) as u16;
 
+        // In DMA mode, the core reads the packet from the endpoint's buffer, which it fits in: the
+        // buffer holds a max-size packet.
+        let data = if self.dma() {
+            // SAFETY: written before the driver started, read-only since.
+            unsafe { *self.state.in_buffer.get() }
+        } else {
+            core::ptr::null_mut()
+        };
+
         let mut searched = false;
+        let mut retries = 0;
         loop {
             self.wait_in_idle().await?;
-            if !packet.is_empty() {
+            if self.dma() {
+                // SAFETY: only this endpoint's owner writes to the buffer, and the core is done
+                // with it: the endpoint is idle.
+                unsafe { core::slice::from_raw_parts_mut(data, packet.len()) }.copy_from_slice(packet);
+                dcache::clean(data, packet.len());
+            } else if !packet.is_empty() {
                 self.wait_fifo_space(packet.len()).await?;
             }
 
@@ -2533,7 +3182,21 @@ where
                 let now = self.regs.dsts().read().fnsof();
                 let poll = self.state.iso_in_poll_frame.load(Ordering::Relaxed);
                 let (frame, rearms) = if poll != NO_FRAME {
-                    let polls = (now.wrapping_sub(poll) & mask) / interval + 1;
+                    let mut polls = (now.wrapping_sub(poll) & mask) / interval + 1;
+                    // A high-bandwidth endpoint polled every microframe, armed for the next one,
+                    // sometimes had the host get only a part of its packets there, while another
+                    // isochronous IN endpoint was waiting for its poll: as if the core had not
+                    // fetched the last ones in time. Armed a microframe later, it gets them all,
+                    // at up to a transfer every two microframes.
+                    if interval == 1 && self.state.in_transactions.load(Ordering::Relaxed) > 1 {
+                        polls += 1;
+                    }
+                    // A frame of the other parity than before: some hosts poll only in frames of
+                    // one parity for a while. (Here, a retry has an interval of 1.)
+                    let missed = self.state.iso_in_deadline.load(Ordering::Relaxed);
+                    if retries > 0 && poll.wrapping_add(polls) & 1 == missed & 1 {
+                        polls += 1;
+                    }
                     (poll.wrapping_add(polls * interval) & mask, 0)
                 } else if !searched {
                     // `rearms` counts the frames after this one, so the tries cover one interval.
@@ -2548,13 +3211,21 @@ where
                 self.state.iso_in_rearms.store(rearms, Ordering::Relaxed);
                 self.state.iso_in_len.store(packet.len() as u16, Ordering::Relaxed);
                 self.state.iso_in_deadline.store(frame, Ordering::Release);
-                self.start_in_transfer(packet.len());
-                set_in_frame_parity(self.regs, index, frame);
-                self.write_fifo(packet);
+                if self.dma() {
+                    // The core fetches the packet as soon as the endpoint is enabled, so the
+                    // parity goes first.
+                    set_in_frame_parity(self.regs, index, frame);
+                    self.regs.diepdma(index).write_value(data as u32);
+                    self.start_in_transfer(packet.len());
+                } else {
+                    self.start_in_transfer(packet.len());
+                    set_in_frame_parity(self.regs, index, frame);
+                    self.write_fifo(packet);
+                }
                 true
             });
             if !armed {
-                return Ok(());
+                return Ok(packet.len());
             }
 
             // Wait until the host collects it, or the interrupt discards it.
@@ -2576,11 +3247,30 @@ where
                     frame
                 };
                 self.state.iso_in_poll_frame.store(poll, Ordering::Relaxed);
-                return Ok(());
+                return Ok(packet.len());
             }
 
-            // The host did not poll where expected: find its frame again.
-            self.state.iso_in_poll_frame.store(NO_FRAME, Ordering::Relaxed);
+            let sent = usize::from(self.state.iso_in_sent.load(Ordering::Relaxed));
+            if sent > 0 {
+                let frame = self.state.iso_in_deadline.load(Ordering::Acquire);
+                self.state.iso_in_poll_frame.store(frame, Ordering::Relaxed);
+                return Ok((sent * usize::from(self.max_packet_size())).min(packet.len()));
+            }
+
+            let retry = retries < ISO_IN_RETRIES;
+            if retry {
+                retries += 1;
+                // Look through another interval.
+                searched = false;
+            }
+            let poll = if retry && interval == 1 {
+                // The host skipped a frame. Any later one will do.
+                self.regs.dsts().read().fnsof()
+            } else {
+                // The host did not poll where expected: find its frame again.
+                NO_FRAME
+            };
+            self.state.iso_in_poll_frame.store(poll, Ordering::Relaxed);
         }
     }
 
@@ -2639,16 +3329,35 @@ impl<'d, M> embassy_usb_driver::EndpointIn for Endpoint<'d, In, M>
 where
     M: SharedRawMutex,
 {
+    type Writer<'r>
+        = OtgWriter<'d, 'r, M>
+    where
+        Self: 'r;
+
+    fn into_writer<'r>(self, ring: &'r mut [u8]) -> Self::Writer<'r>
+    where
+        Self: 'r,
+    {
+        OtgWriter::new(self, ring)
+    }
+
     async fn write_transfer(&mut self, buf: &[u8], needs_zlp: bool) -> Result<(), EndpointError> {
         if self.info.ep_type == EndpointType::Isochronous {
-            // One packet per service interval, which `buf` must fit in. `needs_zlp` doesn't apply.
-            if buf.len() > usize::from(self.max_packet_size()) {
-                return Err(EndpointError::BufferOverflow);
-            }
-            return Ok(self.write_iso_packet(buf).await?);
+            // `needs_zlp` doesn't apply.
+            return self.write_isochronous(buf).await.map(|_| ());
         }
 
         Ok(self.write_non_iso_transfer(buf, needs_zlp).await?)
+    }
+
+    async fn write_isochronous(&mut self, buf: &[u8]) -> Result<usize, EndpointError> {
+        // One packet per service interval, or up to three at high speed for a high-bandwidth
+        // endpoint, which `buf` must fit in.
+        let transactions = usize::from(self.state.in_transactions.load(Ordering::Relaxed));
+        if buf.len() > usize::from(self.max_packet_size()) * transactions {
+            return Err(EndpointError::BufferOverflow);
+        }
+        Ok(self.write_iso_packet(buf).await?)
     }
 }
 
@@ -2664,6 +3373,27 @@ where
         }
 
         let max_packet_size = usize::from(self.max_packet_size());
+
+        // `max_transfer_len` reads a core register. Before the bus is enabled the core may not be
+        // clocked, and on some chips (STM32N6) reading it then stalls the bus. The endpoint is
+        // only enabled once the bus is.
+        if !self.state.in_enabled.load(Ordering::Acquire) {
+            return Err(EndpointDisabledError);
+        }
+
+        if self.dma() {
+            // As much as the endpoint's buffer holds at a time.
+            // SAFETY: written before the driver started, read-only since.
+            let cap = unsafe { *self.state.in_buffer_cap.get() };
+            let len = min(self.max_transfer_len(), cap / max_packet_size * max_packet_size);
+            for transfer in buf.chunks(len) {
+                self.write_dma(transfer).await?;
+            }
+            if needs_zlp && buf.len().is_multiple_of(max_packet_size) {
+                self.write_dma(&[]).await?;
+            }
+            return Ok(());
+        }
 
         // The core sends each packet as soon as it is in the FIFO, so the next packets are written
         // while earlier ones go out.
@@ -2706,8 +3436,38 @@ impl<'d, M> Endpoint<'d, In, M>
 where
     M: SharedRawMutex,
 {
+    /// Sends `buf` as one transfer by DMA, from the endpoint's buffer, which it must fit in.
+    /// Returns once the core has it: the next transfer waits for this one to complete.
+    async fn write_dma(&mut self, buf: &[u8]) -> Result<(), EndpointDisabledError> {
+        trace!("write_dma ep={:?} len={}", self.info.addr, buf.len());
+        // The core may still read the buffer for the transfer before.
+        self.wait_in_idle().await?;
+
+        // SAFETY: written before the driver started, read-only since. Only this endpoint's owner
+        // writes to the buffer, and the core is done with it.
+        let data = unsafe { *self.state.in_buffer.get() };
+        unsafe { core::slice::from_raw_parts_mut(data, buf.len()) }.copy_from_slice(buf);
+        dcache::clean(data, buf.len());
+        self.start_dma(data, buf.len());
+        Ok(())
+    }
+
+    /// Starts a transfer of `len` bytes by DMA from `data`, which the core reads past the data
+    /// cache. The endpoint must be idle.
+    fn start_dma(&self, data: *const u8, len: usize) {
+        let index = self.info.addr.index();
+        self.mutex.lock(|| {
+            self.regs.diepdma(index).write_value(data as u32);
+            self.start_in_transfer(len);
+        });
+    }
+
     async fn write_packet_inner(&mut self, buf: &[u8]) -> Result<(), EndpointDisabledError> {
         trace!("write_packet ep={:?} data={:?}", self.info.addr, Bytes(buf));
+
+        if self.dma() {
+            return self.write_dma(buf).await;
+        }
 
         self.wait_in_idle().await?;
         if buf.len() > 0 {
@@ -2764,8 +3524,15 @@ where
         // Take the SETUP and arm EP0 OUT for its transfer in one critical section, so that the
         // interrupt handler cannot read a newer SETUP from the RX FIFO in between.
         let data = self.mutex.lock(|| {
-            // An entry that the interrupt handler did not read yet can be a newer SETUP.
-            if self.regs.gintsts().read().rxflvl() {
+            // An entry that the interrupt handler did not read yet can be a newer SETUP. In DMA
+            // mode, the handler finds one by DOEPDMA, which arming EP0 OUT overwrites.
+            let newer = if self.ep_out.dma() {
+                let ints = self.regs.doepint(0).read();
+                ints.stup() || ints.0 & DOEPINT_STPKTRX != 0
+            } else {
+                self.regs.gintsts().read().rxflvl()
+            };
+            if newer {
                 return None;
             }
 
@@ -2790,15 +3557,16 @@ where
             // that arms EP0 OUT for the first packet of a transfer: the status stage does
             // not arm it again.
             let index = self.ep_out.info.addr.index();
-            self.regs.doeptsiz(index).modify(|w| {
-                w.set_rxdpid_stupcnt(3);
-                w.set_pktcnt(1);
-                w.set_xfrsiz(u32::from(self.max_packet_size));
-            });
-            self.regs.doepctl(index).modify(|w| {
-                w.set_epena(true);
-                w.set_cnak(true);
-            });
+            let dma = self.ep_out.dma();
+            arm_out_regs(
+                self.regs,
+                self.ep_out.state,
+                index,
+                dma,
+                u32::from(self.max_packet_size),
+                1,
+                true,
+            );
 
             Some(data)
         });
@@ -3093,6 +3861,7 @@ mod tests {
                     None,
                     max_packet_size,
                     max_packet_size,
+                    0,
                     EndpointInterval::NONE,
                 )
                 .unwrap();
@@ -3102,6 +3871,7 @@ mod tests {
                     None,
                     max_packet_size,
                     max_packet_size,
+                    0,
                     EndpointInterval::NONE,
                 )
                 .unwrap();
@@ -3136,10 +3906,10 @@ mod tests {
                 driver.alloc_endpoint_in(&config).unwrap();
             }
             driver
-                .alloc_endpoint::<Out>(EndpointType::Control, None, 64, 64, EndpointInterval::NONE)
+                .alloc_endpoint::<Out>(EndpointType::Control, None, 64, 64, 0, EndpointInterval::NONE)
                 .unwrap();
             driver
-                .alloc_endpoint::<In>(EndpointType::Control, None, 64, 64, EndpointInterval::NONE)
+                .alloc_endpoint::<In>(EndpointType::Control, None, 64, 64, 0, EndpointInterval::NONE)
                 .unwrap();
             state.rx_fifo_packet_words(phy_type.high_speed(), None)
         };
@@ -3171,6 +3941,60 @@ mod tests {
         // At high speed, a packet of every periodic endpoint.
         assert_eq!(state.rx_fifo_packet_words(false, None), 2 * (16 + 1) + 2 * 3);
         assert_eq!(state.rx_fifo_packet_words(true, None), 3 * (16 + 1) + 2 * 3);
+    }
+
+    #[test]
+    fn dma_buffers_are_aligned_and_the_bulk_endpoints_share_the_rest() {
+        #[repr(align(32))]
+        struct Aligned([u8; 4096 + 1]);
+        let storage = StateStorage::<4>::new(CriticalSectionRawMutex::new());
+        let state = storage.as_state();
+        let mut buf = Aligned([0; 4096 + 1]);
+        // Start one byte off a 32-byte boundary: the driver skips to the next one.
+        let dma = &mut buf.0[1..];
+        let end = dma.as_ptr() as usize + dma.len();
+        let mut driver = Driver::new(&mut [], instance(state.clone()), Config::default()).with_dma(dma);
+
+        let bulk = EndpointConfig::new(None, EndpointType::Bulk, 64, EndpointInterval::NONE);
+        driver.alloc_endpoint_out(&bulk).unwrap();
+        driver.alloc_endpoint_in(&bulk).unwrap();
+        let interrupt = EndpointConfig::new(None, EndpointType::Interrupt, 8, EndpointInterval::from_ms(1));
+        driver.alloc_endpoint_in(&interrupt).unwrap();
+        let iso = EndpointConfig::new(None, EndpointType::Isochronous, 64, EndpointInterval::from_ms(1));
+        driver.alloc_endpoint_in(&iso).unwrap();
+        let _ = driver.start(64);
+
+        let regions = |index: usize| unsafe {
+            let ep = &state.ep_states[index];
+            [
+                (*ep.out_buffer.get() as usize, *ep.out_buffer_cap.get()),
+                (*ep.in_buffer.get() as usize, *ep.in_buffer_cap.get()),
+            ]
+        };
+        // EP0 OUT has room for the SETUP packets after its data.
+        assert_eq!(regions(0)[0].1, 64);
+        assert_eq!(regions(0)[1].1, 64);
+        // The interrupt endpoint gets its packet, rounded up to 32 bytes, and the isochronous one
+        // its packet.
+        assert_eq!(regions(2)[1].1, 32);
+        assert_eq!(regions(3)[1].1, 64);
+        // The bulk endpoints share what is left of the 4065 aligned bytes after the 384 above, in
+        // whole packets: 28 more each.
+        assert_eq!(regions(1)[0].1, 64 + 1792);
+        assert_eq!(regions(1)[1].1, 64 + 1792);
+
+        let mut all: Vec<(usize, usize)> = (0..4).flat_map(regions).filter(|r| r.1 != 0).collect();
+        all.sort();
+        for (i, &(addr, cap)) in all.iter().enumerate() {
+            assert_eq!(addr % 32, 0);
+            let cap = if addr == regions(0)[0].0 {
+                cap + EP0_SETUP_AREA
+            } else {
+                cap
+            };
+            let next = all.get(i + 1).map_or(end, |r| r.0);
+            assert!(addr + cap <= next);
+        }
     }
 
     #[test]

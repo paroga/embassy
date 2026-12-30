@@ -9,13 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased - ReleaseDate
 
 D-cache:
-- feat: stm32: new `dcache` feature. On chips whose core has a D-cache (F7, H7, H7RS, N6), while it is on, the drivers clean and invalidate the cache lines of the buffers their DMA reads and writes: the generic DMA transfers (also those of JPEG) and ring buffers, SDMMC, DMA2D, DCMIPP, LTDC, CRYP, UCPD, triggered SPI, the NPU and Ethernet (the packet buffers, and the descriptors, padded to 32 bytes; `DMACCR.DSL` skips the padding on ETH v2). A buffer a DMA writes should start and end at a 32-byte cache line. Without the feature, such buffers have to be in memory that isn't cached.
+- feat: stm32: new `dcache` feature. On chips whose core has a D-cache (F7, H7, H7RS, N6), while it is on, the drivers clean and invalidate the cache lines of the buffers their DMA reads and writes: the generic DMA transfers (also those of JPEG) and ring buffers, SDMMC, DMA2D, DCMIPP, LTDC, CRYP, UCPD, triggered SPI, the NPU, VENC and Ethernet (the packet buffers, and the descriptors, padded to 32 bytes; `DMACCR.DSL` skips the padding on ETH v2). A buffer a DMA writes should start and end at a 32-byte cache line. Without the feature, such buffers have to be in memory that isn't cached. The USB OTG drivers maintain the memory their DMA uses (`with_dma`) without the feature too.
 - breaking: stm32/eth: with the `dcache` feature, RX buffers must be 32-byte aligned (a pool with `ALIGN = 32`): the driver panics otherwise.
 
 DCMIPP:
 - breaking: stm32/dcmipp: `capture()` takes the frame buffer as `&mut [u8]` instead of a raw pointer.
+- feat: stm32/dcmipp: Pipe1 ISP blocks: bad pixel removal, black level, exposure / white balance gains, demosaicing filters, contrast curve, statistics, and RGB to YUV conversion (`ColorMatrix::RGB_TO_YUV601`, `RGB_TO_YUV709`).
+- feat: stm32/dcmipp: `ColorMatrix` constants for full range YUV (`RGB_TO_YUV601_FULL`, `RGB_TO_YUV709_FULL`) and from YUV to RGB (`YUV601_TO_RGB` and others), for sensors that send YUV.
+- feat: stm32/dcmipp: decimation of the input of Pipe1 and before the downsize of Pipe1 and Pipe2, and `Pipe1Config::line_removal` for the statistics lines that a sensor puts around the picture.
+- feat: stm32/dcmipp: `set_regions` draws the outlines of up to 8 regions of interest, on Pipe1 and Pipe2, and Pipe2 has `set_gamma_enable`.
+- feat: stm32/dcmipp: `Pipe1::start_streaming` writes frames into rings of up to 128 lines with line events, for an encoder that reads them as they come (`position`, `wait_position`).
 - fix: stm32/dcmipp: `capture()` doesn't write past the buffer. Pipe0 sets its dump limit to the buffer's length and gives the new `Error::BufferTooSmall` for a frame that didn't fit; Pipe1 and Pipe2 give it without starting when crop or downsize sets a frame height whose pitch times lines exceeds the buffer. All pipes assert the documented 16-byte alignment.
 - fix: stm32/dcmipp: a `capture()` whose future is dropped stops the pipe. Before, it went on writing the buffer after the caller got it back.
+- breaking: stm32/dcmipp: `ColorMatrix::clamp` is a `Clamp`, the range of the output: `Full`, `Rgb` or `Yuv`. As a `bool` it clamped R, G and B to the YUV ranges, and so did `ColorMatrix::IDENTITY`, which doesn't any more.
 
 Executor:
 - fix: stm32/executor: `InterruptExecutor::spawner()` no longer returns a spawner for an uninitialized executor when called while `start()` runs, for example from a higher-priority interrupt.
@@ -45,6 +51,12 @@ H5:
 - feat: stm32/dma2d: support the STM32H5E/F DMA2D (`dma2d_v3`). Its interrupts are enabled in `DMA2D_IER`, `fill` converts the color to the ARGB8888 `DMA2D_OCOLR` format, and the background accepts YCbCr.
 - feat: stm32/jpeg: enable the JPEG codec on STM32H5E/F. Its GPDMA transfers use 8-beat bursts on all GPDMA chips, as ST Cube does: with single beats the H5F5 codec stalled after a few hundred bytes.
 - feat: stm32/adc: ADC3 of STM32H5E/F has `Temperature`, `VrefInt` and `Vbat` internal channels.
+
+VENC:
+- feat: stm32/venc: H.264 and JPEG encoder of the STM32N6 (`Venc`, in `H264Mode` or `JpegMode`). H.264: IDR and P frames, or IDR frames only without reference frames, CAVLC (constrained baseline) or CABAC (main), the QP set per frame, and the input whole or a few macroblock rows at a time through a ring (`encode_rows`, `Nv12Ring`).
+- feat: stm32/venc: `RowFrame::push_written` takes ring rows written by a producer that does not wait for the encoder, like a camera interface streaming into the ring; an encoder a ring behind fails the frame with `Error::InputOverrun`.
+- feat: stm32/venc: H.264 slices. `Venc::set_slice_rows` splits the frames into slices of that many macroblock rows. While a frame is encoded, `RowFrame::ready` and `RowFrame::wait_ready` return how much of its output is done, whole slices, so it can be sent before the frame ends; `RowFrame::output` returns those bytes and `RowFrame::is_done` whether the frame ended.
+- feat: stm32/venc: H.264 options that may change per frame, `Venc::set_options` with `H264Options`: deblocking filter and its offsets, chroma QP offset, constrained intra prediction, the 8x8 transform (high profile), quarter or whole pixel motion vectors, cyclic intra refresh, an intra area and two regions of interest with their own QP (`MbArea`), rate control per macroblock, and a QP change of flat macroblocks. `Venc::frame_stats` returns what the encoder found in the last frame (`FrameStats`: QP sum, squared error, flat macroblocks), and `Venc::hardware_config` what it is built with.
 
 LTDC / DMA2D:
 - fix: stm32/ltdc: `set_buffer` no longer panics (`unreachable!`) after `wait_line`. The line interrupt is now one-shot and `set_buffer` ignores the line flag.
@@ -127,10 +139,15 @@ VREFBUF:
 
 USB:
 - fix: stm32/usb n6: write all of `USBPHYC_CR` (`RETENABLEN1`, `CMN`, `FSEL`, `OTGDISABLE0`) instead of only `FSEL`. The value read back could be 0, which left the PHY in retention mode: it did not clock the OTG core, so the core soft reset never finished and host mode never took effect.
+- feat: stm32/usb n6: `rcc::Config::hse_div2_osc` selects whether the HSE is halved for the USB PHYs. With `HseDiv2Osc` in `mux.otgphy1sel` or `otgphy2sel`, the PHY takes it straight from the oscillator, and no longer loses packets each time the CPU enters or leaves Sleep.
+- feat: stm32/usb: the device driver implements `EndpointOut::into_reader()` and `EndpointIn::into_writer()` with `EndpointRequestReader`/`EndpointRequestWriter`.
 - fix: stm32/usb g5: set usb33sv when using the USB peripheral.
 - change: stm32/usb otg: a `Driver` with a high-speed PHY (`new_hs`, `new_hs_dedicated_pins`, `new_hs_ulpi`) makes a high-speed device. It needs the `high-speed` feature of embassy-usb; without it `embassy_usb::Builder::new` panics.
+- feat: stm32/usb-host: `HostDriver::with_dma` moves the data with the OTG core's DMA, in descriptor (scatter/gather) DMA mode where the core supports it, else in buffer DMA mode. On N6 it also makes the OTG peripheral a secure, privileged RIF master, so its DMA can reach the memory of the application.
+- feat: stm32/usb otg: `Driver::with_dma` moves the data of the device endpoints with the OTG core's DMA, in buffer DMA mode, on the OTG_HS cores. On N6 it also makes the OTG peripheral a secure, privileged RIF master, as `HostDriver::with_dma` does.
 - fix: stm32/usb-host: all host channels of the OTG peripheral can be used: 8, 12 or 16 depending on the chip. Before, at most as many pipes as device endpoints could be open at once.
 - fix: stm32/usb g0b0: enable the USB supply (`PWR_CR2.USV`); USB did not work without it.
+- fix: stm32/usb: dropping the `UsbDevice` disables its endpoints before the clock of the OTG core goes off. A task that used an endpoint afterwards read a core without a clock.
 - fix: stm32/usb wba2: use the USB register and packet memory layout of this chip (32-bit buffer descriptors).
 - fix: stm32/usb-host: pipes now return `Disconnected` when their device is removed from a hub, including pending transfers.
 - change: stm32/usb: on isochronous endpoints, `read_transfer` receives one packet and `write_transfer` sends one packet per call, instead of packets of several service intervals. `write_transfer` returns `EndpointError::BufferOverflow` when `buf` is longer than `max_packet_size`, and ignores `needs_zlp`. Applies to the USB and OTG peripherals.

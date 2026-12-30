@@ -1,9 +1,12 @@
 //! Media Transfer Protocol (MTP / PTP) USB device class implementation.
 
 use core::cell::Cell;
+use core::future::poll_fn;
 use core::mem::MaybeUninit;
+use core::task::Poll;
 
 use embassy_sync::blocking_mutex::CriticalSectionMutex;
+use embassy_sync::waitqueue::AtomicWaker;
 
 use super::types::*;
 use crate::class::read_packet;
@@ -85,6 +88,7 @@ impl ControlInner {
 /// Shared state between the USB control handler and [`MtpClass`].
 pub struct ControlShared {
     inner: CriticalSectionMutex<Cell<ControlInner>>,
+    abort_waker: AtomicWaker,
 }
 
 impl ControlShared {
@@ -92,6 +96,7 @@ impl ControlShared {
     pub const fn new() -> Self {
         Self {
             inner: CriticalSectionMutex::new(Cell::new(ControlInner::new())),
+            abort_waker: AtomicWaker::new(),
         }
     }
 
@@ -130,6 +135,33 @@ impl ControlShared {
         })
     }
 
+    /// Waits until the host cancels a transaction (`REQ_CANCEL`) or resets the device (`REQ_RESET`),
+    /// and clears the request like [`take_cancel`](Self::take_cancel) and
+    /// [`take_reset`](Self::take_reset) do.
+    ///
+    /// Returns [`MtpError::Cancelled`] or [`MtpError::Reset`].
+    ///
+    /// The host may send its next command right after the request, so stop the transaction at once:
+    /// a data phase still being read would take the command for data. Run the transaction in a
+    /// `select` with this future, and poll this one first. Once ready for the next command, set the
+    /// status back to [`resp::OK`] with [`set_device_status`](Self::set_device_status): the host
+    /// may poll it until then.
+    ///
+    /// Only one task can wait at a time.
+    pub async fn wait_abort(&self) -> MtpError {
+        poll_fn(|cx| {
+            self.abort_waker.register(cx.waker());
+            if self.take_reset() {
+                Poll::Ready(MtpError::Reset)
+            } else if let Some(tx_id) = self.take_cancel() {
+                Poll::Ready(MtpError::Cancelled(tx_id))
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
+    }
+
     fn set_cancel(&self, tx_id: u32) {
         self.inner.lock(|cell| {
             let mut inner = cell.get();
@@ -137,6 +169,7 @@ impl ControlShared {
             inner.device_status = resp::DEVICE_BUSY;
             cell.set(inner);
         });
+        self.abort_waker.wake();
     }
 
     fn request_reset(&self) {
@@ -147,6 +180,7 @@ impl ControlShared {
             inner.reset_pending = true;
             cell.set(inner);
         });
+        self.abort_waker.wake();
     }
 
     fn reset(&self) {
@@ -745,6 +779,7 @@ impl<'a, 'd, D: Driver<'d>> DataInWriter<'a, 'd, D> {
 #[cfg(test)]
 mod tests {
     use embassy_futures::block_on;
+    use embassy_futures::join::join;
 
     use super::*;
     use crate::device::Config as DeviceConfig;
@@ -860,6 +895,21 @@ mod tests {
         assert_eq!(shared.device_status(), resp::OK);
         assert!(shared.take_reset());
         assert!(!shared.take_reset());
+    }
+
+    #[test]
+    fn wait_abort_wakes_on_cancel_and_reset() {
+        let shared = ControlShared::new();
+
+        let (abort, ()) = block_on(join(shared.wait_abort(), async { shared.set_cancel(7) }));
+        assert_eq!(abort, MtpError::Cancelled(7));
+        assert_eq!(shared.take_cancel(), None);
+        assert_eq!(shared.device_status(), resp::DEVICE_BUSY);
+
+        let (abort, ()) = block_on(join(shared.wait_abort(), async { shared.request_reset() }));
+        assert_eq!(abort, MtpError::Reset);
+        assert!(!shared.take_reset());
+        assert_eq!(shared.device_status(), resp::OK);
     }
 
     #[test]
