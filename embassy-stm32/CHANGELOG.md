@@ -22,6 +22,7 @@ Executor:
 
 JPEG:
 - fix: stm32/jpeg: `encode()` no longer loses the last words of the picture: it read how much the DMA had transferred while that was still running.
+- fix: stm32/jpeg: encode no longer fails with `OutputTooSmall` when the JFIF header length is not a multiple of 4.
 
 OPAMP:
 - fix: stm32/opamp (L4, L5, U0, U3, U5): `buffer_ext` and `pga_ext` set `OPAMODE` to follower and PGA mode. Before, the opamp stayed in standalone mode with its inverting input unconnected.

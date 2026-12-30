@@ -15,7 +15,7 @@ use panic_probe as _;
 const W: u16 = 64;
 const H: u16 = 64;
 
-#[repr(align(4))]
+#[repr(align(32))]
 struct Aligned<const N: usize>([u8; N]);
 
 #[embassy_executor::main]
