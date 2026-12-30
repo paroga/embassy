@@ -609,6 +609,20 @@ pub trait EndpointIn: Endpoint {
     ///   service interval's data. Bulk and interrupt endpoints never return this.
     async fn write_transfer(&mut self, buf: &[u8], needs_zlp: bool) -> Result<(), EndpointError>;
 
+    /// Like [`write_transfer`](Self::write_transfer) for an isochronous endpoint, but returns how
+    /// many bytes of `buf` the host collected, as far as the driver knows.
+    ///
+    /// A host may collect only the first packets of a high-bandwidth endpoint's service interval.
+    /// USB doesn't repeat isochronous packets, so the driver drops the others and returns the
+    /// length of those that went out, a multiple of `max_packet_size`. The caller can send the
+    /// rest in a way its class allows. Data that fits in a packet is never cut.
+    ///
+    /// The default implementation is for drivers that can't tell: it returns `buf.len()`.
+    async fn write_isochronous(&mut self, buf: &[u8]) -> Result<usize, EndpointError> {
+        self.write_transfer(buf, false).await?;
+        Ok(buf.len())
+    }
+
     /// Writer of this endpoint, returned by [`into_writer`](Self::into_writer).
     ///
     /// Drivers that send only from the caller's buffer use [`EndpointRequestWriter`].
