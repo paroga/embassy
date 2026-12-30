@@ -1,7 +1,7 @@
 //! USB Video Class (UVC) implementation.
 //!
-//! Supports Device mode (acting as a USB camera). This module holds the definitions that
-//! don't depend on the mode.
+//! Supports both Device mode (acting as a USB camera) and Host mode (streaming from USB
+//! cameras). This module holds the definitions shared by both.
 
 /// USB Video base class code.
 pub const USB_CLASS_VIDEO: u8 = 0x0E;
@@ -199,6 +199,9 @@ const GUID_I420: [u8; 16] = fourcc_guid(*b"I420");
 const GUID_H264: [u8; 16] = fourcc_guid(*b"H264");
 
 /// The pixel format of a video stream.
+///
+/// The host driver reports formats that have a variant of their own as that variant, never as
+/// [`Uncompressed`](Self::Uncompressed) or [`FrameBased`](Self::FrameBased) with the same GUID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum PixelFormat {
@@ -264,6 +267,28 @@ impl PixelFormat {
             PixelFormat::H264 => true,
             PixelFormat::FrameBased { variable_size, .. } => variable_size,
             _ => false,
+        }
+    }
+
+    /// The format named by a `VS_FORMAT_UNCOMPRESSED` descriptor.
+    fn from_uncompressed(guid: [u8; 16], bits_per_pixel: u8) -> Self {
+        match guid {
+            GUID_YUY2 => PixelFormat::Yuy2,
+            GUID_NV12 => PixelFormat::Nv12,
+            GUID_I420 => PixelFormat::I420,
+            _ => PixelFormat::Uncompressed { guid, bits_per_pixel },
+        }
+    }
+
+    /// The format named by a `VS_FORMAT_FRAME_BASED` descriptor.
+    fn from_frame_based(guid: [u8; 16], bits_per_pixel: u8, variable_size: bool) -> Self {
+        match guid {
+            GUID_H264 => PixelFormat::H264,
+            _ => PixelFormat::FrameBased {
+                guid,
+                bits_per_pixel,
+                variable_size,
+            },
         }
     }
 }
@@ -400,3 +425,5 @@ impl StreamControl {
 }
 
 pub mod device;
+
+pub mod host;
