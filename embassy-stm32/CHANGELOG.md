@@ -119,6 +119,7 @@ USB:
 - fix: stm32/usb g5: set usb33sv when using the USB peripheral.
 - change: stm32/usb otg: a `Driver` with a high-speed PHY (`new_hs`, `new_hs_dedicated_pins`, `new_hs_ulpi`) makes a high-speed device. It needs the `high-speed` feature of embassy-usb; without it `embassy_usb::Builder::new` panics.
 - feat: stm32/usb-host: `HostDriver::with_dma` moves the data with the OTG core's DMA, in descriptor (scatter/gather) DMA mode where the core supports it, else in buffer DMA mode. On N6 it also makes the OTG peripheral a secure, privileged RIF master, so its DMA can reach the memory of the application.
+- feat: stm32/usb otg: `Driver::with_dma` moves the data of the device endpoints with the OTG core's DMA, in buffer DMA mode, on the OTG_HS cores. On N6 it also makes the OTG peripheral a secure, privileged RIF master, as `HostDriver::with_dma` does.
 - fix: stm32/usb-host: all host channels of the OTG peripheral can be used: 8, 12 or 16 depending on the chip. Before, at most as many pipes as device endpoints could be open at once.
 - fix: stm32/usb g0b0: enable the USB supply (`PWR_CR2.USV`); USB did not work without it.
 - fix: stm32/usb: dropping the `UsbDevice` disables its endpoints before the clock of the OTG core goes off. A task that used an endpoint afterwards read a core without a clock.

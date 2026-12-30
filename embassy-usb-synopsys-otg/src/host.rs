@@ -15,7 +15,7 @@ use embassy_usb_driver::{EndpointInfo, EndpointType, Speed};
 use portable_atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU16, AtomicUsize, Ordering};
 
 use crate::otg_v1::{Otg, vals};
-use crate::{PhyType, SharedRawMutex};
+use crate::{GHWCFG2_OTG_ARCH_INTERNAL_DMA, HBSTLEN_INCR4, PhyType, SharedRawMutex, dcache};
 
 // Per-channel event flags, OR'd into an AtomicU16 mailbox by the ISR.
 const EV_XFRC: u16 = 1 << 0;
@@ -43,8 +43,6 @@ const EV_BNA: u16 = 1 << 14;
 const HCINT_NYET_MASK: u32 = 1 << 6;
 /// HCINT.AHBERR bit, and HCINTMSK.AHBERRM (not exposed by the PAC structs).
 const HCINT_AHBERR_MASK: u32 = 1 << 2;
-/// GHWCFG2.OTG_ARCH: the core has an internal DMA.
-const GHWCFG2_OTG_ARCH_INTERNAL_DMA: u32 = 2;
 /// GHWCFG4.DESC_DMA: the core supports scatter/gather (descriptor) DMA.
 const GHWCFG4_DESC_DMA: u32 = 1 << 30;
 /// HCINT.BNA: the channel reached a descriptor that isn't active.
@@ -88,8 +86,6 @@ const DESC_SUP: u32 = 1 << 24;
 const DESC_NBYTES_MASK: u32 = 0x1_ffff;
 /// [`DESC_NBYTES_MASK`] of isochronous descriptors.
 const DESC_ISO_NBYTES_MASK: u32 = 0xfff;
-/// GAHBCFG.HBSTLEN: INCR4 bursts, as ST's HAL uses.
-const HBSTLEN_INCR4: u8 = 0b0011;
 
 enum ChannelEvent {
     None,
@@ -4036,54 +4032,6 @@ impl<T: pipe::IsBulkOrIsochronous, D: pipe::IsOut, M: SharedRawMutex> Drop for O
 
 /// Frame numbers wrap around at this (HFNUM.FRNUM).
 const FRAME_MASK: u16 = 0x3fff;
-
-/// Data cache maintenance for memory the core's DMA reads or writes.
-///
-/// Cortex-M7 and Cortex-M55 cores can have a data cache, which the DMA doesn't see. The
-/// operations work on whole 32-byte lines, the line size of both, and do nothing while the
-/// cache is off (SCB CCR.DC, which reads 0 on cores without one) or on other architectures.
-mod dcache {
-    /// Cache line size, and the alignment of what the DMA writes to.
-    pub(super) const LINE: usize = 32;
-
-    #[cfg(target_arch = "arm")]
-    fn by_line(op: usize, ptr: *const u8, len: usize) {
-        const CCR: *const u32 = 0xE000_ED14usize as _;
-        // SAFETY: CCR is readable on every M-profile core, and the cache maintenance registers
-        // exist where CCR.DC can be set.
-        unsafe {
-            if len == 0 || CCR.read_volatile() & (1 << 16) == 0 {
-                return;
-            }
-            core::arch::asm!("dsb sy", options(nostack, preserves_flags));
-            let end = ptr as usize + len;
-            let mut addr = ptr as usize & !(LINE - 1);
-            while addr < end {
-                (op as *mut u32).write_volatile(addr as u32);
-                addr += LINE;
-            }
-            core::arch::asm!("dsb sy", "isb", options(nostack, preserves_flags));
-        }
-    }
-
-    /// Writes the lines covering `ptr..ptr + len` back to memory, so the DMA reads what the CPU
-    /// wrote.
-    pub(super) fn clean(ptr: *const u8, len: usize) {
-        #[cfg(target_arch = "arm")]
-        by_line(0xE000_EF68, ptr, len); // DCCMVAC
-        #[cfg(not(target_arch = "arm"))]
-        let _ = (ptr, len);
-    }
-
-    /// Discards the lines covering `ptr..ptr + len`, so the CPU reads what the DMA wrote. Other
-    /// data in those lines is lost too.
-    pub(super) fn invalidate(ptr: *const u8, len: usize) {
-        #[cfg(target_arch = "arm")]
-        by_line(0xE000_EF5C, ptr, len); // DCIMVAC
-        #[cfg(not(target_arch = "arm"))]
-        let _ = (ptr, len);
-    }
-}
 
 /// Yield to the executor, allowing other tasks to run.
 async fn yield_now() {
