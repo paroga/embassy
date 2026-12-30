@@ -12,6 +12,9 @@
 //! writes the SPS and PPS itself, in front of every IDR frame, so a decoder can start at any of
 //! them.
 //!
+//! [`Venc::frame_stats`] tells what the encoder found in the last frame, such as its mean QP and
+//! its squared error.
+//!
 //! [`Venc::set_slice_rows`] splits each frame into slices of a few macroblock rows, which
 //! [`RowFrame::ready`] hands out as the encoder finishes them, to send a frame while the rest of
 //! it is still being encoded.
@@ -185,6 +188,19 @@ pub enum Entropy {
 /// every QP.
 pub const CABAC_TABLE_LEN: usize = 52 * 2 * 464;
 
+/// What the encoder found in the last frame, see [`Venc::frame_stats`].
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct FrameStats {
+    /// Macroblocks.
+    pub mbs: u32,
+    /// The sum of their QPs: their mean QP times `mbs`.
+    pub qp_sum: u32,
+    /// The sum of the squared luma errors of 13x13 pixels of each macroblock, for the PSNR:
+    /// `10 log10(255² 169 mbs / squared_error)`.
+    pub squared_error: u32,
+}
+
 /// What the encoder is built with: the configuration registers, see
 /// [`Venc::hardware_config`].
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -261,6 +277,7 @@ pub struct H264Mode<'b> {
     intra: bool,
     /// Macroblock rows per slice, 0 for one slice per frame.
     slice_rows: u8,
+    stats: FrameStats,
     _buffers: PhantomData<&'b mut [u8]>,
 }
 
@@ -416,6 +433,7 @@ impl<'b> H264Mode<'b> {
             need_idr: true,
             intra,
             slice_rows: 0,
+            stats: FrameStats::default(),
             _buffers: PhantomData,
         })
     }
@@ -508,6 +526,11 @@ impl<'b> H264Mode<'b> {
         }
         let regs = T::regs();
         let len = stream_len(regs, dst, aligned);
+        self.stats = FrameStats {
+            mbs: self.mb_w * self.mb_h,
+            qp_sum: regs.swreg25().read().qp_sum() * 2,
+            squared_error: regs.squared_error().read(),
+        };
         if !self.intra {
             self.reference = 1 - self.reference;
         }
@@ -769,6 +792,11 @@ impl<'d, 'b, T: Instance> Venc<'d, T, H264Mode<'b>> {
         }
         self.mode.slice_rows = rows;
         Ok(())
+    }
+
+    /// What the encoder found in the last frame it finished.
+    pub fn frame_stats(&self) -> FrameStats {
+        self.mode.stats
     }
 
     /// Write the SPS and PPS, with their start codes, into `dst`. [`encode`](Self::encode)
