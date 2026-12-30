@@ -261,12 +261,16 @@ where
                     ep.iso_in_rearms.store(rearms - 1, Ordering::Relaxed);
                     let frame = frame_number.wrapping_add(1) & frame_mask;
                     ep.iso_in_deadline.store(frame, Ordering::Release);
-                    let len = ep.iso_in_len.load(Ordering::Relaxed);
-                    r.dieptsiz(ep_num).write(|w| {
-                        w.set_mcnt(1);
-                        w.set_pktcnt(1);
-                        w.set_xfrsiz(u32::from(len));
-                    });
+                    // In DMA mode, XFRSIZ counts what the core fetched into the FIFO: written back,
+                    // the core would fetch the packet a second time, from past its end.
+                    if !dma {
+                        let len = ep.iso_in_len.load(Ordering::Relaxed);
+                        r.dieptsiz(ep_num).write(|w| {
+                            w.set_mcnt(1);
+                            w.set_pktcnt(1);
+                            w.set_xfrsiz(u32::from(len));
+                        });
+                    }
                     set_in_frame_parity(r, ep_num, frame);
                     // The host can still poll in the rest of the frame. If it collected the packet
                     // meanwhile, it did so in this frame, which `write_iso_packet` takes as its poll
@@ -584,7 +588,7 @@ struct EpState {
     iso_in_deadline: AtomicU16,
     /// Remaining moves of the armed packet onto the next frame. No moves left discards the packet.
     iso_in_rearms: AtomicU16,
-    /// `DIEPTSIZ.XFRSIZ` written back when the armed packet moves to the next frame.
+    /// `DIEPTSIZ.XFRSIZ` written back when the armed packet moves to the next frame, outside DMA mode.
     iso_in_len: AtomicU16,
     /// DSTS.FNSOF when an IN transfer last completed.
     in_done_frame: AtomicU16,
@@ -1011,8 +1015,6 @@ where
     /// `buffer` and the rings must be in memory the core's DMA can reach: not in the DTCM of an STM32F7 or
     /// STM32H7, for example. On Cortex-M cores with a data cache, the driver cleans and
     /// invalidates the cache lines of the buffers around each transfer.
-    ///
-    /// Isochronous endpoints aren't supported in DMA mode: their allocation fails.
     pub fn with_dma(mut self, buffer: &'d mut [u8]) -> Self {
         self.dma_buffer = Some(buffer);
         self
@@ -1126,11 +1128,6 @@ where
 
         // The packet memory holds the largest packet at either speed.
         let buffer_size = max_packet_size.max(full_speed_max_packet_size);
-
-        if ep_type == EndpointType::Isochronous && self.dma_buffer.is_some() {
-            error!("Isochronous endpoints are not supported in DMA mode");
-            return Err(EndpointAllocError);
-        }
 
         if D::dir() == Direction::Out && self.dma_buffer.is_none() {
             if self.ep_out_buffer_offset + buffer_size as usize > self.ep_out_buffer.len() {
@@ -2626,6 +2623,18 @@ where
         let index = self.info.addr.index();
         self.mutex.lock(|| {
             if self.dma() {
+                if self.info.ep_type == EndpointType::Isochronous {
+                    // As below, before the endpoint is enabled: the core takes a packet as soon
+                    // as it is.
+                    let frame_is_odd = self.regs.dsts().read().fnsof() & 0x01 == 1;
+                    self.regs.doepctl(index).modify(|r| {
+                        if frame_is_odd {
+                            r.set_sd0pid_sevnfrm(true);
+                        } else {
+                            r.set_soddfrm(true);
+                        }
+                    });
+                }
                 let len = u32::from(self.max_packet_size()) * u32::from(packets);
                 arm_out_regs(self.regs, self.state, index, true, len, packets, true);
                 return;
@@ -2778,8 +2787,10 @@ where
                 return Ok(n);
             }
 
-            // A short packet, or a ZLP, ends the transfer before what was armed.
-            let ended = len < self.state.out_dma_len.load(Ordering::Relaxed) as usize;
+            // A short packet, or a ZLP, ends the transfer before what was armed. An isochronous
+            // packet is one per service interval, never merged with the next one.
+            let ended = len < self.state.out_dma_len.load(Ordering::Relaxed) as usize
+                || self.info.ep_type == EndpointType::Isochronous;
             self.state.out_size.store(EP_OUT_BUFFER_EMPTY, Ordering::Release);
             let mut arm_len = self.state.out_arm_len.load(Ordering::Relaxed) as usize;
             if !ended && n < buf.len() {
@@ -2993,10 +3004,24 @@ where
         }
         .clamp(1, u32::from(mask / 2) + 1) as u16;
 
+        // In DMA mode, the core reads the packet from the endpoint's buffer, which it fits in: the
+        // buffer holds a max-size packet.
+        let data = if self.dma() {
+            // SAFETY: written before the driver started, read-only since.
+            unsafe { *self.state.in_buffer.get() }
+        } else {
+            core::ptr::null_mut()
+        };
+
         let mut searched = false;
         loop {
             self.wait_in_idle().await?;
-            if !packet.is_empty() {
+            if self.dma() {
+                // SAFETY: only this endpoint's owner writes to the buffer, and the core is done
+                // with it: the endpoint is idle.
+                unsafe { core::slice::from_raw_parts_mut(data, packet.len()) }.copy_from_slice(packet);
+                dcache::clean(data, packet.len());
+            } else if !packet.is_empty() {
                 self.wait_fifo_space(packet.len()).await?;
             }
 
@@ -3020,9 +3045,17 @@ where
                 self.state.iso_in_rearms.store(rearms, Ordering::Relaxed);
                 self.state.iso_in_len.store(packet.len() as u16, Ordering::Relaxed);
                 self.state.iso_in_deadline.store(frame, Ordering::Release);
-                self.start_in_transfer(packet.len());
-                set_in_frame_parity(self.regs, index, frame);
-                self.write_fifo(packet);
+                if self.dma() {
+                    // The core fetches the packet as soon as the endpoint is enabled, so the
+                    // parity goes first.
+                    set_in_frame_parity(self.regs, index, frame);
+                    self.regs.diepdma(index).write_value(data as u32);
+                    self.start_in_transfer(packet.len());
+                } else {
+                    self.start_in_transfer(packet.len());
+                    set_in_frame_parity(self.regs, index, frame);
+                    self.write_fifo(packet);
+                }
                 true
             });
             if !armed {
@@ -3734,7 +3767,7 @@ mod tests {
         let interrupt = EndpointConfig::new(None, EndpointType::Interrupt, 8, EndpointInterval::from_ms(1));
         driver.alloc_endpoint_in(&interrupt).unwrap();
         let iso = EndpointConfig::new(None, EndpointType::Isochronous, 64, EndpointInterval::from_ms(1));
-        assert!(driver.alloc_endpoint_in(&iso).is_err());
+        driver.alloc_endpoint_in(&iso).unwrap();
         let _ = driver.start(64);
 
         let regions = |index: usize| unsafe {
@@ -3747,14 +3780,16 @@ mod tests {
         // EP0 OUT has room for the SETUP packets after its data.
         assert_eq!(regions(0)[0].1, 64);
         assert_eq!(regions(0)[1].1, 64);
-        // The interrupt endpoint gets its packet, rounded up to 32 bytes.
+        // The interrupt endpoint gets its packet, rounded up to 32 bytes, and the isochronous one
+        // its packet.
         assert_eq!(regions(2)[1].1, 32);
-        // The bulk endpoints share what is left of the 4065 aligned bytes after the 320 above, in
-        // whole packets: 29 more each.
-        assert_eq!(regions(1)[0].1, 64 + 1856);
-        assert_eq!(regions(1)[1].1, 64 + 1856);
+        assert_eq!(regions(3)[1].1, 64);
+        // The bulk endpoints share what is left of the 4065 aligned bytes after the 384 above, in
+        // whole packets: 28 more each.
+        assert_eq!(regions(1)[0].1, 64 + 1792);
+        assert_eq!(regions(1)[1].1, 64 + 1792);
 
-        let mut all: Vec<(usize, usize)> = (0..3).flat_map(regions).filter(|r| r.1 != 0).collect();
+        let mut all: Vec<(usize, usize)> = (0..4).flat_map(regions).filter(|r| r.1 != 0).collect();
         all.sort();
         for (i, &(addr, cap)) in all.iter().enumerate() {
             assert_eq!(addr % 32, 0);
