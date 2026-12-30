@@ -96,6 +96,8 @@ pub enum Error {
     BusError,
     /// The encoder timed out.
     Timeout,
+    /// The input ring overran: see [`RowFrame::push_written`].
+    InputOverrun,
 }
 
 /// The input picture. Rows are `stride` pixels apart: the width rounded up to 16. All planes
@@ -805,6 +807,7 @@ impl<'d, 'b, T: Instance> Venc<'d, T, H264Mode<'b>> {
             written: 0,
             running: None,
             result: None,
+            overrun: false,
             finished: false,
         })
     }
@@ -827,6 +830,9 @@ pub struct RowFrame<'e, 'b, T: Instance> {
     running: Option<StopOnDrop<T>>,
     /// How the frame ended, once it has.
     result: Option<Result<(), Error>>,
+    /// The producer of [`push_written`](Self::push_written) overwrote rows before the encoder
+    /// read them.
+    overrun: bool,
     /// [`finish`](Self::finish) took the result: nothing for `drop` to undo.
     finished: bool,
 }
@@ -847,6 +853,40 @@ impl<'e, 'b, T: Instance> RowFrame<'e, 'b, T> {
     /// writes, and the CPU must clean what it writes itself.
     pub async fn push_uncached(&mut self, fill: impl AsyncFnOnce(&mut [u8], &mut [u8])) -> Result<(), Error> {
         self.push_inner(fill, false).await
+    }
+
+    /// Take the next macroblock row as written into its slot of the ring, by a producer that
+    /// does not wait for the encoder, like a camera interface streaming into the ring, with the
+    /// D-cache holding no line of the ring. The encoder starts after the first half of the
+    /// ring, so it has the other half to catch up. If it is too far behind, as it has not read
+    /// the rows that the producer writes next, into the slot after this one, it goes on with
+    /// what is in the ring, and [`finish`](Self::finish) fails with [`Error::InputOverrun`].
+    pub fn push_written(&mut self) -> Result<(), Error> {
+        if self.written >= self.rows {
+            return Err(Error::InvalidInput);
+        }
+        let regs = T::regs();
+        if self.running.is_some() {
+            // Only once started: `start` clears what an abandoned frame left.
+            let status = STATUS.swap(0, Ordering::Acquire);
+            if status != 0 {
+                self.status(pac::venc::regs::Swreg1(status));
+            }
+            if let Some(r) = self.result {
+                return r.and(Err(Error::Timeout));
+            }
+            let read = regs.swreg497().read().mb_rd_ptr() as usize;
+            if self.written + 1 >= read + 2 * self.depth {
+                self.overrun = true;
+            }
+        }
+        self.written += 1;
+        if self.running.is_some() {
+            regs.swreg497().modify(|w| w.set_mb_wr_ptr(self.written as u16));
+        } else if self.written >= self.depth.min(self.rows) {
+            self.start();
+        }
+        Ok(())
     }
 
     /// Start the encoder in low-latency mode, on the rows written so far.
@@ -924,8 +964,14 @@ impl<'e, 'b, T: Instance> RowFrame<'e, 'b, T> {
         }
         T::regs().swreg497().write(|_| {});
         let (kind, aligned) = (self.kind, self.aligned);
+        let len = self.enc.end::<T>(kind, result, self.dst, aligned);
         self.finished = true;
-        self.enc.end::<T>(kind, result, self.dst, aligned)
+        if self.overrun {
+            // The frame holds rows of the next: so does the reference frame.
+            self.enc.need_idr = true;
+            return Err(Error::InputOverrun);
+        }
+        len
     }
 
     /// Note the interrupt status bits: the end of the frame, or more rows read.
