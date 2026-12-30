@@ -3,7 +3,8 @@
 //! The VENC of the STM32N6 encodes H.264 frames and JPEG pictures in hardware.
 //!
 //! [`Venc`] owns the peripheral, in a mode: [`H264Mode`] or [`JpegMode`]. [`Venc::new_h264`],
-//! [`Venc::new_h264_intra`] and [`Venc::new_jpeg`] create it in one.
+//! [`Venc::new_h264_intra`] and [`Venc::new_jpeg`] create it in one, and [`Venc::into_h264`],
+//! [`Venc::into_h264_intra`] and [`Venc::into_jpeg`] switch to another.
 //!
 //! In H.264 mode, [`H264Mode`], the encoder reads the input picture and the reference frame, and
 //! writes the slice NAL unit, start code included, and the reconstructed frame. It produces a
@@ -41,6 +42,7 @@
 
 use core::future::poll_fn;
 use core::marker::PhantomData;
+use core::mem::ManuallyDrop;
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::task::Poll;
 
@@ -405,9 +407,10 @@ pub struct H264Mode<'b> {
     _buffers: PhantomData<&'b mut [u8]>,
 }
 
-/// The video encoder, in mode `M`: [`H264Mode`] or [`JpegMode`]. It owns the peripheral.
+/// The video encoder, in mode `M`: [`H264Mode`] or [`JpegMode`]. It owns the peripheral; the
+/// `into_*` methods switch it to another mode, which starts from a reset encoder.
 pub struct Venc<'d, T: Instance, M: Mode> {
-    _peri: Peri<'d, T>,
+    peri: Peri<'d, T>,
     mode: M,
 }
 
@@ -452,7 +455,16 @@ impl<'d, T: Instance, M: Mode> Venc<'d, T, M> {
     fn start_mode(peri: Peri<'d, T>, mode: M) -> Self {
         enable::<T>();
         mode.init(T::regs());
-        Self { _peri: peri, mode }
+        Self { peri, mode }
+    }
+
+    /// Switch to `mode`: the encoder is reset, so nothing of this mode carries over.
+    fn switch<N: Mode>(self, mode: N) -> Venc<'d, T, N> {
+        let this = ManuallyDrop::new(self);
+        // SAFETY: `this` is not dropped, nor used after; its mode has nothing to drop.
+        let peri = unsafe { core::ptr::read(&this.peri) };
+        disable::<T>();
+        Venc::start_mode(peri, mode)
     }
 
     /// What the encoder is built with.
@@ -462,6 +474,37 @@ impl<'d, T: Instance, M: Mode> Venc<'d, T, M> {
             id: regs.swreg0().read().0,
             config1: regs.swreg63().read().0,
             config2: regs.swreg296().read().0,
+        }
+    }
+
+    /// Switch to JPEG pictures. An H.264 mode's buffers are free again.
+    pub fn into_jpeg(self) -> Venc<'d, T, JpegMode> {
+        self.switch(JpegMode { _private: () })
+    }
+
+    /// Switch to H.264 frames, as [`new_h264`](Venc::new_h264) would. On error, `self` comes
+    /// back unchanged.
+    pub fn into_h264<'b>(
+        self,
+        cfg: H264Config,
+        buffers: &'b mut [u8],
+    ) -> Result<Venc<'d, T, H264Mode<'b>>, (Self, Error)> {
+        match H264Mode::new(cfg, buffers, false) {
+            Ok(mode) => Ok(self.switch(mode)),
+            Err(e) => Err((self, e)),
+        }
+    }
+
+    /// Switch to H.264 IDR frames only, as [`new_h264_intra`](Venc::new_h264_intra) would. On
+    /// error, `self` comes back unchanged.
+    pub fn into_h264_intra<'b>(
+        self,
+        cfg: H264Config,
+        buffers: &'b mut [u8],
+    ) -> Result<Venc<'d, T, H264Mode<'b>>, (Self, Error)> {
+        match H264Mode::new(intra_config(cfg), buffers, true) {
+            Ok(mode) => Ok(self.switch(mode)),
+            Err(e) => Err((self, e)),
         }
     }
 }
