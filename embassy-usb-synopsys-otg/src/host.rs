@@ -4102,7 +4102,89 @@ async fn yield_now() {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
+    use core::future::Future;
+    use core::pin::pin;
+    use core::task::{Context, Poll};
+    use std::sync::Arc;
+    use std::task::Wake;
+
+    use embassy_usb_driver::{Direction, EndpointAddress, EndpointInterval};
+
     use super::*;
+
+    #[derive(Default)]
+    struct Woken(AtomicBool);
+
+    impl Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Wait for a packet of an isochronous stream, and let the interrupt handler handle what
+    /// `event` sets in the registers. Nobody calls `wait_for_device_event`.
+    fn stream_ends_on(event: fn(Otg)) {
+        // The register block of the core, in RAM.
+        let mut regs = std::vec![0u32; 0x1000 / 4];
+        let regs = unsafe { Otg::from_ptr(regs.as_mut_ptr() as *mut ()) };
+        let storage = HostStateStorage::<2>::new(CriticalSectionRawMutex::new());
+        let state = storage.as_host_state();
+        let alloc = OtgHostAllocator {
+            regs,
+            state: state.clone(),
+        };
+        let endpoint = EndpointInfo::new(
+            EndpointAddress::from_parts(1, Direction::In),
+            EndpointType::Isochronous,
+            64,
+            EndpointInterval::from_ms(1),
+        );
+        let pipe = alloc
+            .alloc_pipe::<pipe::Isochronous, pipe::In>(1, &endpoint, None)
+            .unwrap();
+        let mut ring = std::vec![0u32; 256];
+        let ring = unsafe { core::slice::from_raw_parts_mut(ring.as_mut_ptr() as *mut u8, 1024) };
+        let mut stream = pipe.into_reader(ring).unwrap();
+
+        let woken = Arc::new(Woken::default());
+        let waker = woken.clone().into();
+        let mut cx = Context::from_waker(&waker);
+        let mut next = pin!(stream.next());
+        assert!(next.as_mut().poll(&mut cx).is_pending());
+
+        // An interrupt without news of the port does not end the stream.
+        unsafe { on_host_interrupt(regs, &state) };
+        assert!(next.as_mut().poll(&mut cx).is_pending());
+        woken.0.store(false, Ordering::Relaxed);
+
+        event(regs);
+        unsafe { on_host_interrupt(regs, &state) };
+        assert!(woken.0.load(Ordering::Relaxed));
+        assert!(matches!(
+            next.as_mut().poll(&mut cx),
+            Poll::Ready(Err(PipeError::Disconnected))
+        ));
+        // `wait_for_device_event` still gets to know.
+        assert_ne!(
+            state.fields.port_event.load(Ordering::Relaxed) & PORT_EVENT_DISCONNECTED,
+            0
+        );
+    }
+
+    #[test]
+    fn a_disconnect_ends_a_stream() {
+        stream_ends_on(|r| r.gintsts().write(|w| w.set_discint(true)));
+    }
+
+    #[test]
+    fn a_disabled_port_ends_a_stream() {
+        stream_ends_on(|r| {
+            r.hprt().write(|w| w.set_penchng(true));
+            r.gintsts().write(|w| w.set_hprtint(true));
+        });
+    }
 
     #[test]
     fn service_frames_keep_their_phase() {

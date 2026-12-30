@@ -46,4 +46,5 @@ cargo test --manifest-path ./embassy-usb-dfu/Cargo.toml --features dfu
 cargo test --manifest-path ./embassy-usb/Cargo.toml
 cargo test --manifest-path ./embassy-usb/Cargo.toml --features superspeed
 cargo test --manifest-path ./embassy-usb-synopsys-otg/Cargo.toml
+cargo test --manifest-path ./embassy-usb-synopsys-otg/Cargo.toml --features host
 cargo test --manifest-path ./embassy-net/Cargo.toml --features tcp,dhcpv4,medium-ethernet,ipv6
