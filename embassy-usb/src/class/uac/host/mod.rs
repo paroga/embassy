@@ -1,1099 +1,686 @@
-//! USB Audio Class (UAC) handler module.
+//! USB Audio Class (UAC) host driver.
 //!
-//! This module provides functionality for interacting with USB Audio Class devices,
-//! including device registration, control requests, and audio streaming.
+//! Records from and plays to UAC 1.0 and 2.0 devices: USB microphones, speakers, headsets,
+//! sound cards, the microphone of a webcam. Samples are PCM as the device takes them, little
+//! endian, the channels of a sample frame interleaved.
 //!
-//! # Overview
+//! Typical use:
 //!
-//! The UAC handler supports:
-//! - Device enumeration and interface discovery
-//! - Control requests for audio parameters (volume, mute, sampling frequency, etc.)
-//! - Isochronous audio streaming with feedback
-//! - String descriptor retrieval
-//! - Range queries for supported parameter values
+//! ```ignore
+//! let (info, len) = bus.enumerate(BusRoute::Direct(speed), &mut cfg_buf).await?;
+//! let mut uac = UacHost::new(&bus, &cfg_buf[..len], &info)?;
 //!
-//! See the [UAC specification](https://www.usb.org/sites/default/files/audio10.pdf) for more details.
+//! // Record.
+//! let format = *uac.info().recording.as_ref().unwrap().formats().next().unwrap();
+//! let mut rec = uac.start_recording(&format, 48_000, &mut ring).await?;
+//! loop {
+//!     match rec.read().await {
+//!         Ok(samples) => { /* format.channels interleaved samples of format.subframe_size bytes */ }
+//!         Err(UacError::Lost) => { /* a packet is missing: insert silence */ }
+//!         Err(e) => break,
+//!     }
+//! }
 //!
-//! # Usage
-//!
-//! ```rust,ignore
-//! // Register a UAC device
-//! let handler = UacHandler::try_register(&bus, enum_info).await?;
-//!
-//! // Get current sampling frequency
-//! let freq = handler.get_sampling_freq(terminal_id).await?;
-//!
-//! // Start audio output stream. The callback is called repeatedly whenever the buffer is ready to be filled.
-//! let mut output = handler.output()?;
-//! output.output_stream(|buffer| {
-//!     // Fill buffer with audio data
-//! }).await?;
+//! // Play.
+//! let format = *uac.info().playback.as_ref().unwrap().formats().next().unwrap();
+//! let mut play = uac.start_playback(&format, 48_000, &mut ring).await?;
+//! play.run(|buf| { /* fill buf with whole sample frames */ }).await?;
 //! ```
-
-use embassy_usb_driver::EndpointInterval;
-
-use super::uac2_codes;
-pub mod descriptors;
-
-use core::future::{Future, poll_fn};
-use core::pin::pin;
-use core::task::Poll;
+//!
+//! Limits:
+//! - Only PCM (Type I) formats, and only the first AudioStreaming interface that records and the
+//!   first that plays.
+//! - The volume and mute controls are those of the first Feature Unit on the way between the
+//!   stream and its far terminal, on the master channel. [`UacHost::entity_in`] and
+//!   [`UacHost::entity_out`] reach any other control.
+//!
+//! References: USB Device Class Definition for Audio Devices 1.0 (UAC1) and 2.0 (UAC2), and for
+//! Audio Data Formats 1.0 and 2.0.
 
 use aligned::{A4, Aligned};
-use embassy_time::{Duration, Instant, Timer};
-use embassy_usb_driver::host::{HostError, PipeError, UsbHostAllocator, UsbPipe, pipe};
-use embassy_usb_driver::{Direction, EndpointInfo, EndpointType, Speed};
-use heapless::{String, Vec};
+use embassy_futures::select::{Either, select};
+use embassy_usb_driver::host::{HostError, PipeError, UsbHostAllocator, UsbPipe, UsbPipeReader, UsbPipeWriter, pipe};
+use embassy_usb_driver::{
+    Direction as UsbDirection, EndpointAddress, EndpointInfo, EndpointInterval, EndpointType, Speed,
+};
 
-use crate::control::Request;
+use crate::class::uac::{uac1_codes as uac1, uac2_codes as uac2};
 use crate::host::control::{ControlType, Recipient, RequestType, SetupPacket};
-use crate::host::descriptor::DEFAULT_MAX_DESCRIPTOR_SIZE;
-use crate::host::handler::{EnumerationInfo, RegisterError};
+use crate::host::handler::EnumerationInfo;
 
-const MAX_RANGES: usize = 16;
-// 256 is the maximum buffer size that can be used to store a string
-const MAX_STRING_BUF_SIZE: usize = 255;
-// But because these are UTF-16 strings, we can only store 127 characters (first two bytes are part of the header)
-const MAX_STRING_LENGTH: usize = 127;
+mod info;
 
-/// Handler for USB Audio Class (UAC) devices, providing control and streaming functionality.
-///
-/// This struct manages the USB pipes and interface descriptors required to interact with
-/// a UAC device, including control, output, and feedback pipes.
-pub struct UacHandler<'d, A: UsbHostAllocator<'d>> {
-    /// Collection of audio interface descriptors parsed from the device configuration.
-    pub interface_collection: descriptors::AudioInterfaceCollection,
-    /// Control pipe for sending standard and class-specific requests.
-    pub control_channel: A::Pipe<pipe::Control, pipe::InOut>,
-    /// Output pipe for isochronous audio streaming (if available).
-    pub output_channel: Option<A::Pipe<pipe::Isochronous, pipe::Out>>,
-    /// Feedback pipe for isochronous feedback endpoint (if available).
-    pub feedback_channel: Option<A::Pipe<pipe::Isochronous, pipe::In>>,
-    input_terminal_id: u8,
-    output_interface_idx: usize,
-    speed: Speed,
-    _phantom: core::marker::PhantomData<&'d ()>,
-}
+pub use info::{
+    LockDelay, MAX_FORMATS, MAX_RATES, RateRange, StreamKind, UacFormat, UacInfo, UacStreamInfo, UacVersion, find_uac,
+};
+use info::{u16_at, u32_at};
 
-/// Errors that can occur during UAC request handling.
-#[derive(Debug)]
+/// Most sample rate ranges read from a UAC 2.0 clock.
+const MAX_CLOCK_RANGES: usize = 16;
+
+/// The sampling frequency control: of a UAC 1.0 endpoint (§A.10.2) and of a UAC 2.0 clock
+/// source (§A.17.1). The clock selector's control (§A.17.2) and the mute and volume controls of
+/// a Feature Unit (UAC 1.0 §A.10.2, UAC 2.0 §A.17.7) share the numbers.
+const SAMPLING_FREQ_CONTROL: u8 = 0x01;
+const CLOCK_SELECTOR_CONTROL: u8 = 0x01;
+
+/// UAC host error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
-pub enum RequestError {
-    /// The request failed due to a pipe error.
-    RequestFailed(PipeError),
-    /// The device was disconnected during the operation.
-    DeviceDisconnected,
-    /// The device returned an invalid or unexpected response.
+pub enum UacError {
+    /// The configuration has no AudioStreaming interface for PCM, or none of the kind asked for.
+    NoInterface,
+    /// No pipe could be allocated.
+    NoPipe,
+    /// The format doesn't offer the sample rate.
+    UnsupportedRate,
+    /// The device has no such control: no Feature Unit on the way to the stream, or one that
+    /// lacks the control.
+    NoControl,
+    /// The device answered a request with an unexpected length or content.
     InvalidResponse,
-    /// No supported interface was found on the device.
-    NoSupportedInterface,
+    /// A packet of a recording was lost (a transaction error, a missed interval, a full ring).
+    /// The stream goes on.
+    Lost,
+    /// A transfer failed. [`PipeError::Disconnected`] ends a stream.
+    Transfer(PipeError),
+    /// The host controller reported an error.
+    Host(HostError),
 }
 
-/// The `wValue` of a control request to an entity: the control selector in the high byte and the
-/// channel number in the low byte (USB Audio Devices 2.0 §5.2.2).
-///
-/// The selectors in [`uac2_codes::control_selector`] are already in the high byte.
-const fn control_value(control_selector: u16, channel: u8) -> u16 {
-    control_selector | channel as u16
-}
-
-impl<'d, A: UsbHostAllocator<'d>> UacHandler<'d, A> {
-    /// Attempts to register a UAC device and allocate necessary pipes.
-    ///
-    /// This method parses the device's configuration, finds a suitable streaming interface,
-    /// and allocates output and feedback pipes as needed.
-    ///
-    /// Returns a new [`UacHandler`] on success, or a [`RegisterError`] if registration fails.
-    pub async fn try_register(alloc: &A, enum_info: EnumerationInfo) -> Result<Self, RegisterError> {
-        // Steps taken:
-        // 1. Find the first streaming interface with an output endpoint
-        // 2. Connect it to its terminal to find the sampling frequency
-        // 3. Check its format type
-        // 4. Select the right alternate setting for the interface with a SET_INTERFACE request
-        // 5. Allocate up the output pipe and the corresponding feedback pipe, store on Self
-
-        let mut control_channel = alloc.alloc_pipe::<pipe::Control, pipe::InOut>(
-            enum_info.device_address,
-            &EndpointInfo::new(
-                0.into(),
-                EndpointType::Control,
-                (enum_info.device_desc.max_packet_size0 as u16).min(enum_info.speed().max_packet_size()),
-                EndpointInterval::NONE,
-            ),
-            enum_info.split(),
-        )?;
-
-        let mut cfg_desc_buf = [0u8; DEFAULT_MAX_DESCRIPTOR_SIZE];
-        let configuration = enum_info
-            .active_config_or_set_default(&mut control_channel, &mut cfg_desc_buf)
-            .await?;
-
-        let interface_collection = match descriptors::AudioInterfaceCollection::try_from_configuration(&configuration) {
-            Ok(collection) => collection,
-            Err(e) => {
-                warn!("Failed to parse Audio Interface Collection: {:#?}", e);
-                return Err(RegisterError::NoSupportedInterface);
-            }
-        };
-        debug!("[UAC] Audio Interface Collection: {:#?}", interface_collection);
-
-        // Find the first streaming interface with an output endpoint
-        let output_interface_idx = interface_collection
-            .audio_streaming_interfaces
-            .iter()
-            .position(|i| {
-                i.endpoint_descriptor
-                    .map(|e| e.ep_dir() == Direction::Out)
-                    .unwrap_or(false)
-            })
-            .ok_or(RegisterError::NoSupportedInterface)?;
-        let output_interface = &interface_collection.audio_streaming_interfaces[output_interface_idx];
-
-        // Check to see that the terminal link id is valid
-        let input_terminal = interface_collection
-            .control_interface
-            .terminal_descriptors
-            .get(&output_interface.class_descriptor.terminal_link_id)
-            .ok_or(RegisterError::NoSupportedInterface)?;
-
-        debug!("[UAC] Input Terminal: {:#?}", input_terminal);
-
-        // Check to see that the format is PCM
-        if output_interface.class_descriptor.format
-            != uac2_codes::format_type::Format::Type1(uac2_codes::format_type::Type1::PCM)
-        {
-            error!(
-                "[UAC] Only PCM format is supported, got {:?}",
-                output_interface.class_descriptor.format
-            );
-            return Err(RegisterError::NoSupportedInterface);
-        }
-
-        // Find the interface with the most endpoints
-        let streaming_interface = output_interface
-            .interface_descriptors
-            .iter()
-            .max_by_key(|i| i.num_endpoints)
-            .ok_or(RegisterError::NoSupportedInterface)?;
-
-        // Allocate the pipes
-        let mut output_channel = None;
-        let mut feedback_channel = None;
-        let input_terminal_id = output_interface.class_descriptor.terminal_link_id;
-        // Select the correct alternate setting
-        let packet = SetupPacket {
-            request_type: RequestType {
-                direction: Direction::Out,
-                control_type: ControlType::Standard,
-                recipient: Recipient::Interface,
-            },
-            request: Request::SET_INTERFACE,
-            value: streaming_interface.alternate_setting as u16,
-            index: streaming_interface.interface_number as u16,
-            length: 0,
-        };
-        control_channel
-            .control_out(&packet.to_bytes(), &[])
-            .await
-            .map_err(|e| RegisterError::HostError(HostError::PipeError(e)))?;
-        debug!(
-            "[UAC] Set output interface to alternate setting: {}",
-            streaming_interface.alternate_setting
-        );
-
-        if streaming_interface.num_endpoints > 0 {
-            output_channel = Some(
-                alloc.alloc_pipe::<pipe::Isochronous, pipe::Out>(
-                    enum_info.device_address,
-                    &output_interface
-                        .endpoint_descriptor
-                        .unwrap()
-                        .endpoint_info(enum_info.speed()),
-                    enum_info.split(),
-                )?,
-            );
-        }
-        if streaming_interface.num_endpoints > 1
-            && let Some(feedback_endpoint) = output_interface.feedback_endpoint_descriptor
-        {
-            feedback_channel = Some(alloc.alloc_pipe::<pipe::Isochronous, pipe::In>(
-                enum_info.device_address,
-                &feedback_endpoint.endpoint_info(enum_info.speed()),
-                enum_info.split(),
-            )?);
-        }
-
-        Ok(Self {
-            interface_collection,
-            control_channel,
-            output_channel,
-            feedback_channel,
-            input_terminal_id,
-            output_interface_idx,
-            speed: enum_info.speed(),
-            _phantom: core::marker::PhantomData,
-        })
-    }
-
-    /// Returns a [`UacOut`] object for audio output streaming.
-    ///
-    /// Returns an error if the output or feedback pipe is not allocated or if the interface is unsupported.
-    pub async fn output(&mut self) -> Result<UacOut<'d, A>, RequestError> {
-        if self.output_channel.is_none() {
-            error!("[UAC] Output pipe not allocated");
-            return Err(RequestError::DeviceDisconnected);
-        }
-
-        let output_interface = self.output_interface();
-        let num_channels = output_interface.class_descriptor.num_channels;
-        let lock_delay = if let Some(desc) = &output_interface.audio_endpoint_descriptor {
-            if desc.lock_delay_units == 1 {
-                LockDelay::Milliseconds(desc.lock_delay)
-            } else if desc.lock_delay_units == 2 {
-                LockDelay::Samples(desc.lock_delay)
-            } else {
-                LockDelay::Samples(0)
-            }
-        } else {
-            LockDelay::Samples(0)
-        };
-        let bytes_per_sample = match output_interface.format_type_descriptor {
-            Some(descriptors::FormatTypeDescriptor::I(descriptors::FormatTypeI { subslot_size, .. })) => {
-                subslot_size as usize
-            }
-            _ => return Err(RequestError::NoSupportedInterface),
-        };
-        let out_ep_desc = output_interface.endpoint_descriptor.unwrap();
-        let max_bytes_per_packet =
-            usize::from(out_ep_desc.packet_size()) * (1 + usize::from(out_ep_desc.additional_transactions()));
-        // Get the sampling frequency
-        let mut num_retries = 3;
-        let sampling_freq = loop {
-            let sampling_freq = match self.clock_source_id().await {
-                Ok(clock_source_id) => self.get_sampling_freq(clock_source_id).await,
-                Err(e) => Err(e),
-            };
-            if let Err(e) = sampling_freq {
-                num_retries -= 1;
-                if num_retries == 0 {
-                    error!("[UAC] Failed to get sampling frequency after 3 retries: {:#?}", e);
-                    return Err(e);
-                }
-                Timer::after(Duration::from_millis(10)).await;
-                continue;
-            }
-            break sampling_freq.unwrap();
-        };
-        let samples_per_microframe = sampling_freq as f32
-            / match self.speed {
-                Speed::High => 8000.0,
-                _ => 1000.0,
-            };
-
-        Ok(UacOut::<'d, A> {
-            output_channel: self.output_channel.take().unwrap(),
-            feedback_channel: self.feedback_channel.take(),
-            speed: self.speed,
-            samples_per_microframe,
-            microframes_per_microsecond: 1.0 / (if self.speed == Speed::High { 125.0 } else { 1000.0 }),
-            send_start: Instant::from_ticks(0),
-            num_frames: 0,
-            last_feedback_time: Instant::from_ticks(0),
-            lock_delay,
-            num_channels,
-            bytes_per_sample,
-            max_bytes_per_packet,
-            _phantom: core::marker::PhantomData,
-        })
-    }
-
-    /// Returns a reference to the input terminal descriptor associated with this handler.
-    pub fn input_terminal(&self) -> &descriptors::TerminalDescriptor {
-        &self.interface_collection.control_interface.terminal_descriptors[&self.input_terminal_id]
-    }
-
-    /// Returns a reference to the output audio streaming interface descriptor.
-    pub fn output_interface(&self) -> &descriptors::AudioStreamingInterface {
-        &self.interface_collection.audio_streaming_interfaces[self.output_interface_idx]
-    }
-
-    /// The Clock Source that drives the output terminal's clock.
-    ///
-    /// The terminal points at a clock, and that can be a Clock Selector, which has no sampling
-    /// frequency of its own. This follows the selected input of each selector down to the source.
-    pub async fn clock_source_id(&mut self) -> Result<u8, RequestError> {
-        let mut clock_id = self.input_terminal().clock_source_id();
-        // Selectors can feed selectors, but a path has no more steps than there are clocks.
-        for _ in 0..=self.interface_collection.control_interface.clock_descriptors.len() {
-            let interface = self.interface_collection.control_interface.interface_number();
-            match self.interface_collection.control_interface.clock_step(clock_id) {
-                descriptors::ClockStep::Source | descriptors::ClockStep::Other => return Ok(clock_id),
-                descriptors::ClockStep::Selector(source_ids) => {
-                    // A selector with one input has nothing to select, and may not have the control.
-                    let pin = if let [_] = source_ids[..] {
-                        1
-                    } else {
-                        self.get_curr_entity1(
-                            uac2_codes::control_selector::clock_selector::CLOCK_SELECTOR_CONTROL,
-                            0,
-                            clock_id,
-                            interface,
-                        )
-                        .await?
-                    };
-                    clock_id = usize::from(pin)
-                        .checked_sub(1)
-                        .and_then(|i| source_ids.get(i))
-                        .copied()
-                        .ok_or(RequestError::InvalidResponse)?;
-                }
-            }
-        }
-        Err(RequestError::InvalidResponse)
-    }
-
-    /// Retrieves the current sampling frequency from the specified Clock Source.
-    ///
-    /// Returns the sampling frequency in Hz, or an error if the request fails.
-    pub async fn get_sampling_freq(&mut self, clock_source_id: u8) -> Result<u32, RequestError> {
-        let interface = self.interface_collection.control_interface.interface_number();
-        self.get_curr_entity3(
-            uac2_codes::control_selector::clock_source::SAMPLING_FREQ_CONTROL,
-            0,
-            clock_source_id,
-            interface,
-        )
-        .await
-    }
-
-    //-------------------------------------------------------
-    // MARK: Getters
-    // For the control interface
-
-    /// Retrieves the supported language ID from the device.
-    ///
-    /// Returns the language ID as a 16-bit value, or an error if the request fails.
-    pub async fn get_supported_language(&mut self) -> Result<u16, RequestError> {
-        let packet = SetupPacket {
-            request_type: RequestType {
-                direction: Direction::In,
-                control_type: ControlType::Standard,
-                recipient: Recipient::Device,
-            },
-            request: Request::GET_DESCRIPTOR,
-            value: 0x0300, // String descriptor at index 0x00
-            index: 0x00,
-            length: 4,
-        };
-
-        let mut buf = Aligned::<A4, _>([0; 4]);
-
-        self.control_channel
-            .control_in(&packet.to_bytes(), buf.as_mut_slice())
-            .await
-            .map_err(RequestError::RequestFailed)?;
-
-        Ok(u16::from_le_bytes([buf[2], buf[3]]))
-    }
-
-    /// Retrieves a string descriptor from the device.
-    ///
-    /// # Arguments
-    /// * `index` - The string descriptor index
-    /// * `lang_id` - The language ID for the string
-    ///
-    /// Returns the string as a UTF-8 encoded string, or an error if the request fails.
-    pub async fn get_string(
-        &mut self,
-        index: crate::host::descriptor::StringIndex,
-        lang_id: u16,
-    ) -> Result<String<MAX_STRING_LENGTH>, RequestError> {
-        // First, get just the length
-        let packet = SetupPacket {
-            request_type: RequestType {
-                direction: Direction::In,
-                control_type: ControlType::Standard,
-                recipient: Recipient::Device,
-            },
-            request: Request::GET_DESCRIPTOR,
-            value: (0x03 << 8) | index as u16,
-            index: lang_id,
-            length: 2, // Just get the length byte and type byte
-        };
-
-        let mut length_buf = Aligned::<A4, _>([0; 2]);
-        self.control_channel
-            .control_in(&packet.to_bytes(), length_buf.as_mut_slice())
-            .await
-            .map_err(RequestError::RequestFailed)?;
-
-        if length_buf[1] != 0x03 {
-            return Err(RequestError::InvalidResponse);
-        }
-
-        let total_length = length_buf[0] as u16;
-        if total_length == 0 || total_length > MAX_STRING_BUF_SIZE as u16 {
-            return Err(RequestError::InvalidResponse);
-        }
-
-        // Now get the full string with the correct length
-        let packet = SetupPacket {
-            request_type: RequestType {
-                direction: Direction::In,
-                control_type: ControlType::Standard,
-                recipient: Recipient::Device,
-            },
-            request: Request::GET_DESCRIPTOR,
-            value: (0x03 << 8) | index as u16,
-            index: lang_id,
-            length: total_length,
-        };
-
-        let mut buf = Aligned::<A4, _>([0; MAX_STRING_BUF_SIZE]);
-        self.control_channel
-            .control_in(&packet.to_bytes(), &mut buf.as_mut_slice()[..total_length as usize])
-            .await
-            .map_err(RequestError::RequestFailed)?;
-
-        // Rest of the string parsing code...
-        let mut buf = &buf.as_mut_slice()[2..total_length as usize];
-        let mut str = String::new();
-        while buf.len() >= 2 {
-            let b = u16::from_le_bytes([buf[0], buf[1]]);
-            if b == 0 {
-                break;
-            }
-            if let Some(c) = char::from_u32(b as u32) {
-                str.push(c).unwrap(); // We know we won't exceed the buffer size
-            } else {
-                return Err(RequestError::InvalidResponse);
-            }
-            buf = &buf[2..];
-        }
-
-        Ok(str)
-    }
-
-    /// Retrieves a 1-byte current value from a UAC entity.
-    ///
-    /// # Arguments
-    /// * `control_selector` - The control selector (e.g., volume, mute), as in [`uac2_codes::control_selector`]
-    /// * `channel` - The channel number (0 for master control)
-    /// * `entity` - The entity ID
-    /// * `interface` - The interface number
-    ///
-    /// Returns the current value as a u8, or an error if the request fails.
-    pub async fn get_curr_entity1(
-        &mut self,
-        control_selector: u16,
-        channel: u8,
-        entity: u8,
-        interface: u8,
-    ) -> Result<u8, RequestError> {
-        let packet = SetupPacket {
-            request_type: RequestType {
-                direction: Direction::In,
-                control_type: ControlType::Class,
-                recipient: Recipient::Interface,
-            },
-            request: uac2_codes::request_code::CUR,
-            value: control_value(control_selector, channel),
-            index: (entity as u16) << 8 | interface as u16,
-            length: 1,
-        };
-
-        let mut buf = Aligned::<A4, _>([0; 1]);
-
-        self.control_channel
-            .control_in(&packet.to_bytes(), buf.as_mut_slice())
-            .await
-            .map_err(RequestError::RequestFailed)?;
-
-        Ok(buf[0])
-    }
-
-    /// Retrieves a 2-byte current value from a UAC entity.
-    ///
-    /// # Arguments
-    /// * `control_selector` - The control selector (e.g., volume, mute), as in [`uac2_codes::control_selector`]
-    /// * `channel` - The channel number (0 for master control)
-    /// * `entity` - The entity ID
-    /// * `interface` - The interface number
-    ///
-    /// Returns the current value as a u16, or an error if the request fails.
-    pub async fn get_curr_entity2(
-        &mut self,
-        control_selector: u16,
-        channel: u8,
-        entity: u8,
-        interface: u8,
-    ) -> Result<u16, RequestError> {
-        let packet = SetupPacket {
-            request_type: RequestType {
-                direction: Direction::In,
-                control_type: ControlType::Class,
-                recipient: Recipient::Interface,
-            },
-            request: uac2_codes::request_code::CUR,
-            value: control_value(control_selector, channel),
-            index: (entity as u16) << 8 | interface as u16,
-            length: 2,
-        };
-
-        let mut buf = Aligned::<A4, _>([0; 2]);
-
-        self.control_channel
-            .control_in(&packet.to_bytes(), buf.as_mut_slice())
-            .await
-            .map_err(RequestError::RequestFailed)?;
-
-        Ok(u16::from_le_bytes([buf[0], buf[1]]))
-    }
-
-    /// Retrieves a 4-byte current value from a UAC entity.
-    ///
-    /// # Arguments
-    /// * `control_selector` - The control selector (e.g., sampling frequency), as in [`uac2_codes::control_selector`]
-    /// * `channel` - The channel number (0 for master control)
-    /// * `entity` - The entity ID
-    /// * `interface` - The interface number
-    ///
-    /// Returns the current value as a u32, or an error if the request fails.
-    pub async fn get_curr_entity3(
-        &mut self,
-        control_selector: u16,
-        channel: u8,
-        entity: u8,
-        interface: u8,
-    ) -> Result<u32, RequestError> {
-        let packet = SetupPacket {
-            request_type: RequestType {
-                direction: Direction::In,
-                control_type: ControlType::Class,
-                recipient: Recipient::Interface,
-            },
-            request: uac2_codes::request_code::CUR,
-            value: control_value(control_selector, channel),
-            index: (entity as u16) << 8 | interface as u16,
-            length: 4,
-        };
-
-        let mut buf = Aligned::<A4, _>([0; 4]);
-
-        self.control_channel
-            .control_in(&packet.to_bytes(), buf.as_mut_slice())
-            .await
-            .map_err(RequestError::RequestFailed)?;
-
-        Ok(u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]))
-    }
-
-    /// Retrieves the range of supported 1-byte values from a UAC entity.
-    ///
-    /// # Arguments
-    /// * `control_selector` - The control selector (e.g., volume, mute), as in [`uac2_codes::control_selector`]
-    /// * `channel` - The channel number (0 for master control)
-    /// * `entity` - The entity ID
-    /// * `interface` - The interface number
-    ///
-    /// Returns a [`Layout1ParameterBlock`] containing the supported ranges, or an error if the request fails.
-    pub async fn get_range_entity1(
-        &mut self,
-        control_selector: u16,
-        channel: u8,
-        entity: u8,
-        interface: u8,
-    ) -> Result<Layout1ParameterBlock, RequestError> {
-        let packet = SetupPacket {
-            request_type: RequestType {
-                direction: Direction::In,
-                control_type: ControlType::Class,
-                recipient: Recipient::Interface,
-            },
-            request: uac2_codes::request_code::RANGE,
-            value: control_value(control_selector, channel),
-            index: (entity as u16) << 8 | interface as u16,
-            length: size_of::<Layout1ParameterBlock>() as u16,
-        };
-
-        let mut buf = Aligned::<A4, _>([0; size_of::<Layout1ParameterBlock>()]);
-
-        self.control_channel
-            .control_in(&packet.to_bytes(), buf.as_mut_slice())
-            .await
-            .map_err(RequestError::RequestFailed)?;
-
-        let layout = Layout1ParameterBlock::try_from_bytes(buf.as_slice()).ok_or(RequestError::InvalidResponse)?;
-
-        Ok(layout)
-    }
-
-    /// Retrieves the range of supported 2-byte values from a UAC entity.
-    ///
-    /// # Arguments
-    /// * `control_selector` - The control selector (e.g., volume, mute), as in [`uac2_codes::control_selector`]
-    /// * `channel` - The channel number (0 for master control)
-    /// * `entity` - The entity ID
-    /// * `interface` - The interface number
-    ///
-    /// Returns a [`Layout2ParameterBlock`] containing the supported ranges, or an error if the request fails.
-    pub async fn get_range_entity2(
-        &mut self,
-        control_selector: u16,
-        channel: u8,
-        entity: u8,
-        interface: u8,
-    ) -> Result<Layout2ParameterBlock, RequestError> {
-        let packet = SetupPacket {
-            request_type: RequestType {
-                direction: Direction::In,
-                control_type: ControlType::Class,
-                recipient: Recipient::Interface,
-            },
-            request: uac2_codes::request_code::RANGE,
-            value: control_value(control_selector, channel),
-            index: (entity as u16) << 8 | interface as u16,
-            length: size_of::<Layout2ParameterBlock>() as u16,
-        };
-
-        let mut buf = Aligned::<A4, _>([0; size_of::<Layout2ParameterBlock>()]);
-
-        self.control_channel
-            .control_in(&packet.to_bytes(), buf.as_mut_slice())
-            .await
-            .map_err(RequestError::RequestFailed)?;
-
-        let layout = Layout2ParameterBlock::try_from_bytes(buf.as_slice()).ok_or(RequestError::InvalidResponse)?;
-
-        Ok(layout)
-    }
-
-    /// Retrieves the range of supported 4-byte values from a UAC entity.
-    ///
-    /// # Arguments
-    /// * `control_selector` - The control selector (e.g., sampling frequency), as in [`uac2_codes::control_selector`]
-    /// * `channel` - The channel number (0 for master control)
-    /// * `entity` - The entity ID
-    /// * `interface` - The interface number
-    ///
-    /// Returns a [`Layout3ParameterBlock`] containing the supported ranges, or an error if the request fails.
-    pub async fn get_range_entity3(
-        &mut self,
-        control_selector: u16,
-        channel: u8,
-        entity: u8,
-        interface: u8,
-    ) -> Result<Layout3ParameterBlock, RequestError> {
-        let packet = SetupPacket {
-            request_type: RequestType {
-                direction: Direction::In,
-                control_type: ControlType::Class,
-                recipient: Recipient::Interface,
-            },
-            request: uac2_codes::request_code::RANGE,
-            value: control_value(control_selector, channel),
-            index: (entity as u16) << 8 | interface as u16,
-            length: size_of::<Layout3ParameterBlock>() as u16,
-        };
-
-        let mut buf = Aligned::<A4, _>([0; size_of::<Layout3ParameterBlock>()]);
-
-        self.control_channel
-            .control_in(&packet.to_bytes(), buf.as_mut_slice())
-            .await
-            .map_err(RequestError::RequestFailed)?;
-
-        let layout = Layout3ParameterBlock::try_from_bytes(buf.as_slice()).ok_or(RequestError::InvalidResponse)?;
-
-        Ok(layout)
+impl From<PipeError> for UacError {
+    fn from(e: PipeError) -> Self {
+        Self::Transfer(e)
     }
 }
 
-//-------------------------------------------------------
-// MARK: Output stream
+impl From<HostError> for UacError {
+    fn from(e: HostError) -> Self {
+        match e {
+            HostError::PipeError(e) => Self::Transfer(e),
+            e => Self::Host(e),
+        }
+    }
+}
 
-/// Represents an output audio stream to a USB Audio Class (UAC) device.
-///
-/// This struct manages the output and feedback pipes for isochronous audio streaming,
-/// as well as timing and format information required for correct streaming.
-pub struct UacOut<'d, A: UsbHostAllocator<'d>> {
-    /// Output pipe for isochronous audio streaming.
-    pub output_channel: A::Pipe<pipe::Isochronous, pipe::Out>,
-    /// Feedback pipe for isochronous feedback endpoint.
-    pub feedback_channel: Option<A::Pipe<pipe::Isochronous, pipe::In>>,
-    speed: Speed,
-    samples_per_microframe: f32,
-    microframes_per_microsecond: f32,
-    send_start: Instant,
-    num_frames: u64,
-    last_feedback_time: Instant,
-    lock_delay: LockDelay,
-    num_channels: u8,
-    bytes_per_sample: usize,
-    max_bytes_per_packet: usize,
+/// A connected audio device, with its control pipe.
+pub struct UacHost<'d, A: UsbHostAllocator<'d>> {
+    alloc: A,
+    ctrl: A::Pipe<pipe::Control, pipe::InOut>,
+    info: UacInfo,
+    enum_info: EnumerationInfo,
     _phantom: core::marker::PhantomData<&'d ()>,
 }
 
-enum LockDelay {
-    Milliseconds(u16),
-    Samples(u16),
-}
-
-impl<'d, A: UsbHostAllocator<'d>> UacOut<'d, A> {
-    /// Starts the output audio stream, invoking the provided callback to fill each packet.
-    ///
-    /// The callback is called repeatedly with a mutable buffer for each packet to be sent.
-    /// Returns an error if the stream cannot be started or if a USB error occurs.
-    pub async fn output_stream(
-        &mut self,
-        is_connected: impl Fn() -> bool,
-        callback: impl FnMut(&mut [u8]),
-    ) -> Result<(), RequestError> {
-        let mut output_stream_future = pin!(self.output_stream_inner(callback));
-
-        poll_fn(|cx| {
-            // Check USB connection status first
-            if !is_connected() {
-                return Poll::Ready(Err(RequestError::DeviceDisconnected));
-            }
-
-            match output_stream_future.as_mut().poll(cx) {
-                Poll::Ready(result) => Poll::Ready(result),
-                Poll::Pending => {
-                    cx.waker().wake_by_ref();
-                    Poll::Pending
-                }
-            }
+impl<'d, A: UsbHostAllocator<'d> + Clone> UacHost<'d, A> {
+    /// Parse `config_desc`, the active configuration, and open the device's control pipe.
+    pub fn new(alloc: &A, config_desc: &[u8], enum_info: &EnumerationInfo) -> Result<Self, UacError> {
+        let info = find_uac(config_desc).ok_or(UacError::NoInterface)?;
+        let ep0 = EndpointInfo::new(
+            EndpointAddress::from_parts(0, UsbDirection::In),
+            EndpointType::Control,
+            (enum_info.device_desc.max_packet_size0 as u16).min(enum_info.speed().max_packet_size()),
+            EndpointInterval::NONE,
+        );
+        let ctrl = alloc
+            .alloc_pipe::<pipe::Control, pipe::InOut>(enum_info.device_address, &ep0, enum_info.split())
+            .map_err(|_| UacError::NoPipe)?;
+        Ok(Self {
+            alloc: alloc.clone(),
+            ctrl,
+            info,
+            enum_info: *enum_info,
+            _phantom: core::marker::PhantomData,
         })
-        .await
     }
 
-    async fn output_stream_inner(&mut self, mut callback: impl FnMut(&mut [u8])) -> Result<(), RequestError> {
-        // First, update the sampling frequency
-        self.update_sampling_freq().await?;
+    /// What the configuration descriptor says about the function.
+    pub fn info(&self) -> &UacInfo {
+        &self.info
+    }
 
-        let mut output_buffer = Aligned::<A4, _>([0; 1024]);
-        let lock_delay = self.lock_delay_samples();
+    fn stream(&self, kind: StreamKind) -> Result<&UacStreamInfo, UacError> {
+        self.info.stream(kind).ok_or(UacError::NoInterface)
+    }
 
-        // First, send the lock request
-        let data = &output_buffer.as_mut_slice()
-            [..(lock_delay as usize * self.bytes_per_sample).min(self.max_bytes_per_packet)]; // Should already be zeroed out
-        self.output_channel
-            .request_out(data, true)
-            .await
-            .map_err(RequestError::RequestFailed)?;
-
-        debug!(
-            "[UAC] Lock request sent, starting stream with sampling frequency: {} samples/microframe",
-            self.samples_per_microframe
-        );
-
-        // Readjust the max bytes per packet to be a multiple of the frame size
-        let bytes_per_frame = self.bytes_per_sample * self.num_channels as usize;
-        let max_samples_per_packet = self.max_bytes_per_packet / bytes_per_frame;
-        trace!(
-            "[UAC] Max bytes per packet: {}; max samples per packet: {}",
-            self.max_bytes_per_packet, max_samples_per_packet
-        );
-        let mut sample_accumulator = 0.0;
-        loop {
-            // Does the sampling frequency need to be updated?
-            if self.feedback_channel.is_some() && self.last_feedback_time.elapsed() > Duration::from_millis(1) {
-                self.update_sampling_freq().await?;
+    /// The sample rates `format` of the `kind` stream offers, into `out`; returns how many there
+    /// are. UAC 1.0 lists them in the format, UAC 2.0 devices tell them through their clock.
+    pub async fn sample_rates(
+        &mut self,
+        kind: StreamKind,
+        format: &UacFormat,
+        out: &mut [RateRange],
+    ) -> Result<usize, UacError> {
+        match self.info.version {
+            UacVersion::V1 => {
+                let n = format.rates().len().min(out.len());
+                out[..n].copy_from_slice(&format.rates()[..n]);
+                Ok(n)
             }
-            let mut microframes_elapsed = self.microframes_elapsed_since_last_frame();
-
-            // Do we need to wait until the next frame?
-            if microframes_elapsed < 1.0 {
-                Timer::after(Duration::from_micros(
-                    ((1.0 - microframes_elapsed) / self.microframes_per_microsecond) as u64,
-                ))
-                .await;
-                microframes_elapsed = self.microframes_elapsed_since_last_frame();
+            UacVersion::V2 => {
+                let clock = self.clock_source(kind).await?;
+                // wNumSubRanges, then dMIN, dMAX, dRES of each (UAC 2.0 §5.2.3.3).
+                let mut buf = Aligned::<A4, _>([0u8; 2 + 12 * MAX_CLOCK_RANGES]);
+                let n = self
+                    .entity_in(uac2::request_code::RANGE, clock, SAMPLING_FREQ_CONTROL, 0, &mut buf[..])
+                    .await?;
+                if n < 2 {
+                    return Err(UacError::InvalidResponse);
+                }
+                let ranges = (u16_at(&buf[..], 0) as usize).min((n - 2) / 12).min(out.len());
+                for (i, r) in out[..ranges].iter_mut().enumerate() {
+                    let at = 2 + 12 * i;
+                    *r = RateRange {
+                        min: u32_at(&buf[..], at),
+                        max: u32_at(&buf[..], at + 4),
+                        res: u32_at(&buf[..], at + 8),
+                    };
+                }
+                Ok(ranges)
             }
-            let num_microframes_elapsed = microframes_elapsed as u64;
-
-            // Figure out how many samples to send
-            sample_accumulator += self.samples_per_microframe * num_microframes_elapsed as f32;
-            let samples_to_send = sample_accumulator as usize;
-            sample_accumulator -= samples_to_send as f32;
-            let mut bytes_to_send = samples_to_send * bytes_per_frame;
-            // trace!("[UAC] Bytes to send: {}", bytes_to_send);
-            // Chunk the data if it's too large
-            while bytes_to_send > 0 {
-                let num_bytes = self.max_bytes_per_packet.min(bytes_to_send);
-                // Fill the buffer with data
-                let data = &mut output_buffer.as_mut_slice()[..num_bytes];
-                data.fill(0);
-
-                callback(data);
-                bytes_to_send -= num_bytes;
-
-                // Send the data
-                self.output_channel
-                    .request_out(data, true)
-                    .await
-                    .map_err(RequestError::RequestFailed)?;
-            }
-
-            self.num_frames += num_microframes_elapsed;
         }
     }
 
-    /// Updates the current sampling frequency by reading from the feedback endpoint.
+    /// Select `format` of the recording stream at `sample_rate` Hz and start recording.
     ///
-    /// Returns an error if the feedback cannot be read or parsed.
-    pub async fn update_sampling_freq(&mut self) -> Result<(), RequestError> {
-        if self.feedback_channel.is_none() {
-            return Ok(());
-        }
+    /// The host driver keeps receiving into `ring` while the caller is busy (see
+    /// [`UsbPipe::into_reader`]), one packet per service interval, so it should hold several.
+    /// A packet is at most the endpoint's max packet size (a few hundred bytes for 1 ms of
+    /// audio); the synopsys OTG driver rounds each up to a multiple of 32 with 4 bytes more,
+    /// keeps up to 16 in flight in descriptor DMA mode, and takes 2.5 KB for its descriptor list
+    /// and a discard slot: 16 KB is plenty for 1 ms packets of up to 512 bytes.
+    pub async fn start_recording<'r>(
+        &mut self,
+        format: &UacFormat,
+        sample_rate: u32,
+        ring: &'r mut [u8],
+    ) -> Result<RecordingStream<'d, 'r, A>, UacError>
+    where
+        'd: 'r,
+        A: 'r,
+    {
+        self.select(StreamKind::Recording, format, sample_rate).await?;
+        let pipe = self.alloc_endpoint::<pipe::In>(&format.endpoint)?;
+        let stream = pipe.into_reader(ring)?;
+        Ok(RecordingStream {
+            stream,
+            frame_bytes: format.frame_bytes(),
+        })
+    }
 
-        let mut feedback_buffer = Aligned::<A4, _>([0; 4]);
-        let _ = self
-            .feedback_channel
-            .as_mut()
-            .unwrap()
-            .request_in(feedback_buffer.as_mut_slice())
+    /// Select `format` of the playback stream at `sample_rate` Hz, ready to play with
+    /// [`PlaybackStream::run`].
+    ///
+    /// The host driver sends the packets queued in `ring` on its own (see
+    /// [`UsbPipe::into_writer`]), so it should hold several. The queue sets the latency: the
+    /// synopsys OTG driver in descriptor DMA mode takes a slot of the packet size plus 4, rounded
+    /// up to 32 bytes, per service interval, and a descriptor list of 512 B at full speed and
+    /// 2 KB at high speed, aligned to its size. If the format has a feedback endpoint, the
+    /// second half of `ring` receives its packets (see [`UsbPipe::into_reader`]).
+    pub async fn start_playback<'r>(
+        &mut self,
+        format: &UacFormat,
+        sample_rate: u32,
+        ring: &'r mut [u8],
+    ) -> Result<PlaybackStream<'d, 'r, A>, UacError>
+    where
+        'd: 'r,
+        A: 'r,
+    {
+        self.select(StreamKind::Playback, format, sample_rate).await?;
+        let (out_ring, feedback_ring) = if format.feedback_endpoint.is_some() {
+            let half = ring.len() / 2;
+            ring.split_at_mut(half)
+        } else {
+            ring.split_at_mut(ring.len())
+        };
+        let output = self
+            .alloc_endpoint::<pipe::Out>(&format.endpoint)?
+            .into_writer(out_ring)?;
+        let feedback = match &format.feedback_endpoint {
+            Some(ep) => Some(self.alloc_endpoint::<pipe::In>(ep)?.into_reader(feedback_ring)?),
+            None => None,
+        };
+        let speed = self.enum_info.speed();
+        let (microframes_per_second, interval) = match speed {
+            Speed::High => (8000.0, format.endpoint.endpoint_info(speed).interval.microframes()),
+            _ => (1000.0, format.endpoint.endpoint_info(speed).interval.frames()),
+        };
+        Ok(PlaybackStream {
+            output,
+            feedback,
+            speed,
+            samples_per_microframe: sample_rate as f32 / microframes_per_second,
+            nominal_rate: sample_rate as f32 / microframes_per_second,
+            microframes_per_packet: interval.max(1) as f32,
+            lock_delay: format.lock_delay.unwrap_or(LockDelay::Samples(0)),
+            frame_bytes: format.frame_bytes(),
+            max_bytes_per_packet: usize::from(format.endpoint.packet_size())
+                * (1 + usize::from(format.endpoint.additional_transactions())),
+        })
+    }
+
+    /// Stop the `kind` stream (selects alternate setting 0). Drop the stream first.
+    pub async fn stop(&mut self, kind: StreamKind) -> Result<(), UacError> {
+        let interface = self.stream(kind)?.interface;
+        self.set_interface(interface, 0).await
+    }
+
+    /// Mute or unmute the `kind` stream.
+    pub async fn set_mute(&mut self, kind: StreamKind, mute: bool) -> Result<(), UacError> {
+        let unit = self.feature_unit(kind)?;
+        let request = self.cur_request(true);
+        self.entity_out(request, unit, uac1::MUTE_CONTROL, 0, &[mute as u8])
             .await
-            .map_err(RequestError::RequestFailed)?;
-        if let Some(samples_per_microframe) = parse_feedback(self.speed, feedback_buffer.as_slice()) {
-            self.samples_per_microframe = samples_per_microframe;
-            trace!("[UAC] Samples per microframe: {}", self.samples_per_microframe);
+            .map_err(no_control)
+    }
+
+    /// Whether the `kind` stream is muted.
+    pub async fn mute(&mut self, kind: StreamKind) -> Result<bool, UacError> {
+        let unit = self.feature_unit(kind)?;
+        let mut buf = Aligned::<A4, _>([0u8; 1]);
+        let request = self.cur_request(false);
+        let n = self
+            .entity_in(request, unit, uac1::MUTE_CONTROL, 0, &mut buf[..])
+            .await
+            .map_err(no_control)?;
+        if n != 1 {
+            return Err(UacError::InvalidResponse);
         }
-        self.last_feedback_time = Instant::now();
+        Ok(buf[0] != 0)
+    }
+
+    /// Set the volume (the gain of a recording), in 1/256 dB.
+    pub async fn set_volume(&mut self, kind: StreamKind, volume: i16) -> Result<(), UacError> {
+        let unit = self.feature_unit(kind)?;
+        let request = self.cur_request(true);
+        self.entity_out(request, unit, uac1::VOLUME_CONTROL, 0, &volume.to_le_bytes())
+            .await
+            .map_err(no_control)
+    }
+
+    /// The volume, in 1/256 dB.
+    pub async fn volume(&mut self, kind: StreamKind) -> Result<i16, UacError> {
+        let unit = self.feature_unit(kind)?;
+        let request = self.cur_request(false);
+        self.read_i16(request, unit).await
+    }
+
+    /// The volumes the stream offers, in 1/256 dB: the lowest, the highest and the step.
+    pub async fn volume_range(&mut self, kind: StreamKind) -> Result<(i16, i16, i16), UacError> {
+        let unit = self.feature_unit(kind)?;
+        match self.info.version {
+            UacVersion::V1 => Ok((
+                self.read_i16(uac1::GET_MIN, unit).await?,
+                self.read_i16(uac1::GET_MAX, unit).await?,
+                self.read_i16(uac1::GET_RES, unit).await?,
+            )),
+            UacVersion::V2 => {
+                // wNumSubRanges, then wMIN, wMAX, wRES of each (UAC 2.0 §5.2.3.2).
+                let mut buf = Aligned::<A4, _>([0u8; 2 + 6 * 4]);
+                let n = self
+                    .entity_in(uac2::request_code::RANGE, unit, uac1::VOLUME_CONTROL, 0, &mut buf[..])
+                    .await
+                    .map_err(no_control)?;
+                let ranges = if n >= 2 {
+                    (u16_at(&buf[..], 0) as usize).min((n - 2) / 6)
+                } else {
+                    0
+                };
+                if ranges == 0 {
+                    return Err(UacError::InvalidResponse);
+                }
+                let at = |i: usize, field: usize| u16_at(&buf[..], 2 + 6 * i + 2 * field) as i16;
+                Ok((at(0, 0), at(ranges - 1, 1), at(0, 2)))
+            }
+        }
+    }
+
+    /// A class request that writes `data` to control `selector` of channel `channel` (0: the
+    /// master channel) of a terminal, unit or clock (UAC 1.0 §5.2.2, UAC 2.0 §5.2.2). `request`
+    /// is, for example, SET_CUR (0x01) of UAC 1.0 or [`CUR`](crate::class::uac::uac2_codes::request_code::CUR)
+    /// of UAC 2.0.
+    pub async fn entity_out(
+        &mut self,
+        request: u8,
+        entity: u8,
+        selector: u8,
+        channel: u8,
+        data: &[u8],
+    ) -> Result<(), UacError> {
+        let index = ((entity as u16) << 8) | self.info.ac_interface as u16;
+        let setup =
+            SetupPacket::class_interface_out(request, control_value(selector, channel), index, data.len() as u16);
+        self.ctrl.control_out(&setup.to_bytes(), data).await?;
         Ok(())
     }
 
-    fn microframes_elapsed_since_last_frame(&self) -> f32 {
-        if self.send_start == Instant::from_ticks(0) {
-            // We're at the start of the stream, so we want to send 1 microframe
-            1.0
-        } else {
-            (self.send_start.elapsed().as_micros() - (self.num_frames * self.microseconds_per_microframe())) as f32
-                * self.microframes_per_microsecond
+    /// A class request that reads control `selector` of channel `channel` of a terminal, unit
+    /// or clock into `data`; returns how many bytes the device sent. See
+    /// [`entity_out`](Self::entity_out).
+    pub async fn entity_in(
+        &mut self,
+        request: u8,
+        entity: u8,
+        selector: u8,
+        channel: u8,
+        data: &mut [u8],
+    ) -> Result<usize, UacError> {
+        let index = ((entity as u16) << 8) | self.info.ac_interface as u16;
+        let setup =
+            SetupPacket::class_interface_in(request, control_value(selector, channel), index, data.len() as u16);
+        Ok(self.ctrl.control_in(&setup.to_bytes(), data).await?)
+    }
+
+    /// Check the rate, then select `format` and set the rate in the order the release asks for.
+    async fn select(&mut self, kind: StreamKind, format: &UacFormat, sample_rate: u32) -> Result<(), UacError> {
+        let interface = self.stream(kind)?.interface;
+        match self.info.version {
+            UacVersion::V1 => {
+                if !format.rates().iter().any(|r| r.contains(sample_rate)) {
+                    return Err(UacError::UnsupportedRate);
+                }
+                self.set_interface(interface, format.alt).await?;
+                if format.sampling_freq_control {
+                    // SET_CUR of the endpoint's sampling frequency control (UAC 1.0 §5.2.3.2.3.1).
+                    let setup = SetupPacket {
+                        request_type: RequestType {
+                            direction: UsbDirection::Out,
+                            control_type: ControlType::Class,
+                            recipient: Recipient::Endpoint,
+                        },
+                        request: uac1::SET_CUR,
+                        value: (SAMPLING_FREQ_CONTROL as u16) << 8,
+                        index: format.endpoint.endpoint_address as u16,
+                        length: 3,
+                    };
+                    self.ctrl
+                        .control_out(&setup.to_bytes(), &sample_rate.to_le_bytes()[..3])
+                        .await?;
+                }
+            }
+            UacVersion::V2 => {
+                // The clock runs whether or not a stream is selected: set it first.
+                let mut ranges = [RateRange::default(); MAX_CLOCK_RANGES];
+                let n = self.sample_rates(kind, format, &mut ranges).await?;
+                if !ranges[..n].iter().any(|r| r.contains(sample_rate)) {
+                    return Err(UacError::UnsupportedRate);
+                }
+                let clock = self.clock_source(kind).await?;
+                // A clock with a single rate may not let the host set it.
+                let mut cur = Aligned::<A4, _>([0u8; 4]);
+                let n = self
+                    .entity_in(uac2::request_code::CUR, clock, SAMPLING_FREQ_CONTROL, 0, &mut cur[..])
+                    .await?;
+                if n != 4 || u32_at(&cur[..], 0) != sample_rate {
+                    self.entity_out(
+                        uac2::request_code::CUR,
+                        clock,
+                        SAMPLING_FREQ_CONTROL,
+                        0,
+                        &sample_rate.to_le_bytes(),
+                    )
+                    .await?;
+                }
+                self.set_interface(interface, format.alt).await?;
+            }
+        }
+        debug!(
+            "uac: {:?} alt {} at {} Hz, {} channels of {} bytes",
+            kind, format.alt, sample_rate, format.channels, format.subframe_size
+        );
+        Ok(())
+    }
+
+    fn alloc_endpoint<D: pipe::Direction>(
+        &self,
+        ep: &crate::host::descriptor::EndpointDescriptor,
+    ) -> Result<A::Pipe<pipe::Isochronous, D>, UacError> {
+        self.alloc
+            .alloc_pipe::<pipe::Isochronous, D>(
+                self.enum_info.device_address,
+                &ep.endpoint_info(self.enum_info.speed()),
+                self.enum_info.split(),
+            )
+            .map_err(|_| UacError::NoPipe)
+    }
+
+    fn feature_unit(&self, kind: StreamKind) -> Result<u8, UacError> {
+        self.stream(kind)?.feature_unit.ok_or(UacError::NoControl)
+    }
+
+    /// The request that reads (`set == false`) or writes the current value of a control.
+    fn cur_request(&self, set: bool) -> u8 {
+        match (self.info.version, set) {
+            (UacVersion::V1, true) => uac1::SET_CUR,
+            (UacVersion::V1, false) => uac1::GET_CUR,
+            (UacVersion::V2, _) => uac2::request_code::CUR,
         }
     }
 
-    fn microseconds_per_microframe(&self) -> u64 {
-        if self.speed == Speed::High { 125 } else { 1000 }
+    async fn read_i16(&mut self, request: u8, unit: u8) -> Result<i16, UacError> {
+        let mut buf = Aligned::<A4, _>([0u8; 2]);
+        let n = self
+            .entity_in(request, unit, uac1::VOLUME_CONTROL, 0, &mut buf[..])
+            .await
+            .map_err(no_control)?;
+        if n != 2 {
+            return Err(UacError::InvalidResponse);
+        }
+        Ok(i16::from_le_bytes(*buf))
+    }
+
+    /// UAC 2.0: the clock source that clocks the `kind` stream, through the selectors and
+    /// multipliers on the way. A multiplier's rate is that of its source.
+    async fn clock_source(&mut self, kind: StreamKind) -> Result<u8, UacError> {
+        let mut id = self.stream(kind)?.clock.ok_or(UacError::NoControl)?;
+        for _ in 0..=u8::MAX {
+            let Some(e) = self.info.entity(id).copied() else {
+                return Ok(id);
+            };
+            id = match e.kind {
+                uac2::ac_descriptor::CLOCK_SELECTOR => {
+                    // A selector with one input has nothing to select, and may not have the control.
+                    let pin = if let [_] = e.sources() {
+                        1
+                    } else {
+                        let mut pin = Aligned::<A4, _>([0u8; 1]);
+                        let n = self
+                            .entity_in(uac2::request_code::CUR, id, CLOCK_SELECTOR_CONTROL, 0, &mut pin[..])
+                            .await?;
+                        if n != 1 {
+                            return Err(UacError::InvalidResponse);
+                        }
+                        pin[0]
+                    };
+                    let source = (pin as usize).checked_sub(1).and_then(|i| e.sources().get(i));
+                    *source.ok_or(UacError::InvalidResponse)?
+                }
+                uac2::ac_descriptor::CLOCK_MULTIPLIER => *e.sources().first().ok_or(UacError::InvalidResponse)?,
+                _ => return Ok(id),
+            };
+        }
+        Err(UacError::InvalidResponse)
+    }
+
+    async fn set_interface(&mut self, interface: u8, alt: u8) -> Result<(), UacError> {
+        let setup = SetupPacket::set_interface(interface as u16, alt as u16);
+        self.ctrl.control_out(&setup.to_bytes(), &[]).await?;
+        Ok(())
+    }
+}
+
+/// The `wValue` of a request to an entity: the control selector in the high byte and the
+/// channel number in the low byte (UAC 1.0 §5.2.2, UAC 2.0 §5.2.2).
+const fn control_value(selector: u8, channel: u8) -> u16 {
+    ((selector as u16) << 8) | channel as u16
+}
+
+/// A Feature Unit that stalls a request doesn't have the control.
+fn no_control(e: UacError) -> UacError {
+    match e {
+        UacError::Transfer(PipeError::Stall) => UacError::NoControl,
+        e => e,
+    }
+}
+
+/// A running recording, from [`UacHost::start_recording`].
+pub struct RecordingStream<'d, 'r, A: UsbHostAllocator<'d> + 'r>
+where
+    'd: 'r,
+{
+    stream: <A::Pipe<pipe::Isochronous, pipe::In> as UsbPipe<pipe::Isochronous, pipe::In>>::Reader<'r>,
+    frame_bytes: usize,
+}
+
+impl<'d, 'r, A: UsbHostAllocator<'d> + 'r> RecordingStream<'d, 'r, A>
+where
+    'd: 'r,
+{
+    /// Wait for the next packet and return its samples: whole sample frames, each the channels'
+    /// samples in turn, little endian. A packet carries what the device recorded in one service
+    /// interval, usually 1 ms; it can be empty.
+    ///
+    /// The samples stay valid until the next call. [`UacError::Lost`] reports a packet that
+    /// didn't arrive, and the stream goes on; [`UacError::Transfer`] ends it, such as
+    /// `UacError::Transfer(PipeError::Disconnected)`.
+    pub async fn read(&mut self) -> Result<&[u8], UacError> {
+        // Done with the samples of the last call.
+        self.stream.clear(false);
+        match self.stream.next().await {
+            Ok(p) => Ok(&p[..p.len() - p.len() % self.frame_bytes]),
+            // The stream has nothing to give after these.
+            Err(e @ (PipeError::Disconnected | PipeError::BufferOverflow | PipeError::Unsupported)) => {
+                Err(UacError::Transfer(e))
+            }
+            Err(e) => {
+                trace!("uac: lost packet: {:?}", e);
+                Err(UacError::Lost)
+            }
+        }
+    }
+}
+
+/// A selected playback stream, from [`UacHost::start_playback`].
+pub struct PlaybackStream<'d, 'r, A: UsbHostAllocator<'d> + 'r>
+where
+    'd: 'r,
+{
+    output: <A::Pipe<pipe::Isochronous, pipe::Out> as UsbPipe<pipe::Isochronous, pipe::Out>>::Writer<'r>,
+    feedback: Option<<A::Pipe<pipe::Isochronous, pipe::In> as UsbPipe<pipe::Isochronous, pipe::In>>::Reader<'r>>,
+    speed: Speed,
+    /// The rate: samples per microframe at high speed, else per frame.
+    samples_per_microframe: f32,
+    /// The rate without feedback.
+    nominal_rate: f32,
+    /// The service interval: microframes at high speed, else frames.
+    microframes_per_packet: f32,
+    lock_delay: LockDelay,
+    frame_bytes: usize,
+    max_bytes_per_packet: usize,
+}
+
+impl<'d, 'r, A: UsbHostAllocator<'d> + 'r> PlaybackStream<'d, 'r, A>
+where
+    'd: 'r,
+{
+    /// Play: queue a packet per service interval, with as many sample frames as the rate takes.
+    /// The queue paces the stream: `run` fills packets while the queue has room. A device with
+    /// a feedback endpoint tells the rate it consumes samples at.
+    ///
+    /// `fill` gets a zeroed buffer of whole sample frames, the channels' samples in turn, little
+    /// endian, for each packet. Returns only on an error, such as
+    /// `UacError::Transfer(PipeError::Disconnected)` once the device is gone.
+    pub async fn run(&mut self, mut fill: impl FnMut(&mut [u8])) -> Result<(), UacError> {
+        let max_bytes = self.max_bytes_per_packet / self.frame_bytes * self.frame_bytes;
+
+        // Silence for the lock delay first.
+        let lock = (self.lock_delay_samples() as usize * self.frame_bytes).min(max_bytes);
+        self.send(lock, &mut |_| {}).await?;
+
+        let mut sample_accumulator = 0.0;
+        loop {
+            sample_accumulator += self.samples_per_microframe * self.microframes_per_packet;
+            let samples = sample_accumulator as usize;
+            sample_accumulator -= samples as f32;
+            let n = (samples * self.frame_bytes).min(max_bytes);
+            self.send(n, &mut fill).await?;
+        }
+    }
+
+    /// Queue a packet of `len` bytes that `fill` writes into the zeroed slot of the stream, and
+    /// take the feedback that comes in meanwhile.
+    async fn send(&mut self, len: usize, fill: &mut impl FnMut(&mut [u8])) -> Result<(), UacError> {
+        let fill_packet = |buf: &mut [u8]| {
+            buf.fill(0);
+            fill(buf);
+            len
+        };
+        let write = self.output.write_with(len, fill_packet);
+        let Some(feedback) = self.feedback.as_mut() else {
+            return Ok(write.await?);
+        };
+        // Only the feedback is dropped before it's done, so `fill` runs once per packet even
+        // where it runs before the stream has room.
+        let (speed, nominal) = (self.speed, self.nominal_rate);
+        let rate = &mut self.samples_per_microframe;
+        let feedback = async {
+            loop {
+                match feedback.next().await {
+                    Ok(p) => {
+                        if let Some(r) = feedback_rate(speed, p, nominal) {
+                            *rate = r;
+                            trace!("uac: {} samples per microframe", r);
+                        }
+                    }
+                    Err(e @ (PipeError::Disconnected | PipeError::BufferOverflow | PipeError::Unsupported)) => {
+                        return UacError::Transfer(e);
+                    }
+                    // A lost feedback packet: the rate stays.
+                    Err(_) => {}
+                }
+                feedback.clear(false);
+            }
+        };
+        match select(write, feedback).await {
+            Either::First(r) => Ok(r?),
+            Either::Second(e) => Err(e),
+        }
     }
 
     fn lock_delay_samples(&self) -> u16 {
         match self.lock_delay {
-            LockDelay::Milliseconds(ms) => (ms as f32 * self.samples_per_frame()) as u16,
+            LockDelay::Milliseconds(ms) => {
+                let microframes_per_ms = if self.speed == Speed::High { 8.0 } else { 1.0 };
+                (ms as f32 * self.samples_per_microframe * microframes_per_ms) as u16
+            }
             LockDelay::Samples(samples) => samples,
         }
     }
-
-    fn microframes_per_frame(&self) -> u16 {
-        if self.speed == Speed::High { 8 } else { 1 }
-    }
-
-    fn samples_per_frame(&self) -> f32 {
-        self.samples_per_microframe * self.microframes_per_frame() as f32
-    }
 }
 
-/// Parse USB feedback endpoint response into a floating point number.
-///
-/// Returns the number of samples per USB frame (full-speed) or microframe (high-speed),
-/// or `None` if the data is invalid or the speed is unsupported.
+/// The rate in a feedback packet, in samples per (micro)frame: 16.16 fixed point in 4 bytes at
+/// high speed, 10.14 in 3 bytes at full speed (USB 2.0 §5.12.4.2).
 pub fn parse_feedback(speed: Speed, data: &[u8]) -> Option<f32> {
     match speed {
-        Speed::Low => None, // Low-speed doesn't support isochronous transfers.
-
-        Speed::High => {
-            if data.len() < 4 {
-                return None;
-            }
-
-            let fractional_part = u16::from_le_bytes([data[0], data[1]]);
-            let integer_part = u16::from_le_bytes([data[2], data[3]]);
-            // Convert fractional part to float (divide by 2^16 since it's a 16-bit fraction)
-            Some(integer_part as f32 + (fractional_part as f32 / 65536.0))
+        Speed::High if data.len() >= 4 => Some(u32_at(data, 0) as f32 / 65536.0),
+        Speed::Full if data.len() >= 3 => {
+            let raw = u32::from_le_bytes([data[0], data[1], data[2], 0]);
+            Some(raw as f32 / 16384.0)
         }
-
-        Speed::Full => {
-            if data.len() < 3 {
-                return None;
-            }
-
-            // USB 2.0 spec says 10.14 fixed point, left-justified in 24 bits
-            // So we take the 3 bytes and shift left by 2 bits to convert to 10.16-style format
-            let raw = ((data[2] as u32) << 16) | ((data[1] as u32) << 8) | data[0] as u32;
-            let shifted = raw << 2;
-
-            let fractional_part = (shifted & 0xFFFF) as u16;
-            let integer_part = (shifted >> 16) as u16;
-            // Convert fractional part to float (divide by 2^16 since it's a 16-bit fraction)
-            Some(integer_part as f32 + (fractional_part as f32 / 65536.0))
-        }
-
         _ => None,
     }
 }
 
-//-------------------------------------------------------
-// MARK: Response types
-// For the control interface
-
-/// Parameter block for range queries with 1-byte values.
-#[derive(Debug)]
-pub struct Layout1ParameterBlock {
-    /// List of supported value ranges.
-    pub ranges: Vec<Range1, MAX_RANGES>,
-}
-
-impl Layout1ParameterBlock {
-    /// Attempts to parse a [`Layout1ParameterBlock`] from a byte slice.
-    /// Returns [`Some`] if parsing is successful, or [`None`] if the data is invalid.
-    pub fn try_from_bytes(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < 5 {
-            return None;
-        }
-        let num_ranges = u16::from_le_bytes([bytes[0], bytes[1]]);
-        if num_ranges > MAX_RANGES as u16 {
-            warn!(
-                "Number of ranges in Get Range response is greater than the maximum allowed: {}",
-                num_ranges
-            );
-            return None;
-        }
-        let mut ranges = Vec::new();
-        let mut bytes = &bytes[2..];
-        for _ in 0..num_ranges {
-            let range = Range1 {
-                min: bytes[0],
-                max: bytes[1],
-                step: bytes[2],
-            };
-            ranges.push(range).unwrap();
-            bytes = &bytes[3..];
-        }
-        Some(Self { ranges })
-    }
-}
-
-/// Parameter block for range queries with 2-byte values.
-#[derive(Debug)]
-pub struct Layout2ParameterBlock {
-    /// List of supported value ranges.
-    pub ranges: Vec<Range2, MAX_RANGES>,
-}
-
-impl Layout2ParameterBlock {
-    /// Attempts to parse a [`Layout2ParameterBlock`] from a byte slice.
-    /// Returns [`Some`] if parsing is successful, or [`None`] if the data is invalid.
-    pub fn try_from_bytes(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < 8 {
-            return None;
-        }
-        let num_ranges = u16::from_le_bytes([bytes[0], bytes[1]]);
-        if num_ranges > MAX_RANGES as u16 {
-            warn!(
-                "Number of ranges in Get Range response is greater than the maximum allowed: {}",
-                num_ranges
-            );
-            return None;
-        }
-        let mut ranges = Vec::new();
-        let mut bytes = &bytes[2..];
-        for _ in 0..num_ranges {
-            let range = Range2 {
-                min: u16::from_le_bytes([bytes[0], bytes[1]]),
-                max: u16::from_le_bytes([bytes[2], bytes[3]]),
-                step: u16::from_le_bytes([bytes[4], bytes[5]]),
-            };
-            ranges.push(range).unwrap();
-            bytes = &bytes[6..];
-        }
-        Some(Self { ranges })
-    }
-}
-
-/// Parameter block for range queries with 4-byte values.
-#[derive(Debug)]
-pub struct Layout3ParameterBlock {
-    /// List of supported value ranges.
-    pub ranges: Vec<Range4, MAX_RANGES>,
-}
-
-impl Layout3ParameterBlock {
-    /// Attempts to parse a [`Layout3ParameterBlock`] from a byte slice.
-    /// Returns [`Some`] if parsing is successful, or [`None`] if the data is invalid.
-    pub fn try_from_bytes(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < 14 {
-            return None;
-        }
-        let mut ranges = Vec::new();
-        let num_ranges = u16::from_le_bytes([bytes[0], bytes[1]]);
-        if num_ranges > MAX_RANGES as u16 {
-            warn!(
-                "Number of ranges in Get Range response is greater than the maximum allowed: {}",
-                num_ranges
-            );
-            return None;
-        }
-        let mut bytes = &bytes[2..];
-        for _ in 0..num_ranges {
-            let range = Range4 {
-                min: u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
-                max: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-                step: u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
-            };
-            ranges.push(range).unwrap();
-            bytes = &bytes[12..];
-        }
-        Some(Self { ranges })
-    }
-}
-
-/// Represents a range of 4-byte (u32) values.
-#[derive(Debug)]
-pub struct Range4 {
-    /// Minimum value in the range.
-    pub min: u32,
-    /// Maximum value in the range.
-    pub max: u32,
-    /// Step size between values in the range.
-    pub step: u32,
-}
-
-/// Represents a range of 2-byte (u16) values.
-#[derive(Debug)]
-pub struct Range2 {
-    /// Minimum value in the range.
-    pub min: u16,
-    /// Maximum value in the range.
-    pub max: u16,
-    /// Step size between values in the range.
-    pub step: u16,
-}
-
-/// Represents a range of 1-byte (u8) values.
-#[derive(Debug)]
-pub struct Range1 {
-    /// Minimum value in the range.
-    pub min: u8,
-    /// Maximum value in the range.
-    pub max: u8,
-    /// Step size between values in the range.
-    pub step: u8,
+/// The rate in a feedback packet, `None` if it can't be one of a stream of `nominal` samples per
+/// (micro)frame: more than an eighth away from it, like the 0 of a device that hasn't measured yet.
+/// Some full-speed devices send the 16.16 format of high speed.
+fn feedback_rate(speed: Speed, data: &[u8], nominal: f32) -> Option<f32> {
+    let plausible = |r: &f32| (r - nominal).abs() <= nominal / 8.0;
+    parse_feedback(speed, data)
+        .filter(plausible)
+        .or_else(|| parse_feedback(Speed::High, data).filter(plausible))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn control_value_has_the_selector_in_the_high_byte_and_the_channel_in_the_low_byte() {
-        use uac2_codes::control_selector::{clock_source, feature_unit};
-
-        assert_eq!(control_value(clock_source::SAMPLING_FREQ_CONTROL, 0), 0x0100);
-        // Volume of channel 2.
-        assert_eq!(control_value(feature_unit::VOLUME_CONTROL, 2), 0x0202);
-        // Mute of the master channel, then of channel 1.
-        assert_eq!(control_value(feature_unit::MUTE_CONTROL, 0), 0x0100);
-        assert_eq!(control_value(feature_unit::MUTE_CONTROL, 1), 0x0101);
-    }
-}
+mod tests;
