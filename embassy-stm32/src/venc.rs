@@ -2167,3 +2167,1270 @@ foreach_interrupt!(
         }
     };
 );
+
+#[cfg(test)]
+mod tests {
+    use core::future::Future;
+    use core::pin::{Pin, pin};
+    use core::task::{Context, Waker};
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+    use std::vec::Vec;
+
+    use super::*;
+
+    /// A VENC whose registers are plain RAM, others for each test. Nothing happens in them by
+    /// itself: the tests write what the encoder would, and [`irq`] instead of its interrupt.
+    #[derive(Copy, Clone)]
+    struct Fake;
+
+    std::thread_local! {
+        static REGS: *mut u32 = std::vec![0u32; 1024].leak().as_mut_ptr();
+    }
+
+    impl PeripheralType for Fake {}
+    impl SealedInstance for Fake {
+        fn regs() -> Regs {
+            unsafe { Regs::from_ptr(REGS.with(|r| *r) as *mut ()) }
+        }
+    }
+    impl Instance for Fake {
+        type Interrupt = <peripherals::VENC as Instance>::Interrupt;
+    }
+    impl rcc::SealedRccPeripheral for Fake {
+        fn frequency() -> crate::time::Hertz {
+            unreachable!()
+        }
+        fn bus_frequency() -> crate::time::Hertz {
+            unreachable!()
+        }
+        const RCC_INFO: rcc::RccInfo = <peripherals::VENC as rcc::SealedRccPeripheral>::RCC_INFO;
+    }
+    impl rcc::RccPeripheral for Fake {}
+
+    const FRAME_READY: u32 = 1 << 2;
+    const BUS_ERROR: u32 = 1 << 3;
+    const BUFFER_FULL: u32 = 1 << 5;
+    const TIMEOUT: u32 = 1 << 6;
+    const SLICE_READY: u32 = 1 << 8;
+    const LOW_LATENCY: u32 = 1 << 10;
+
+    /// An encoder in `mode`, without the reset and clocks. Not dropped, which would turn them off.
+    fn venc<M: Mode>(mode: M) -> ManuallyDrop<Venc<'static, Fake, M>> {
+        let peri = unsafe { Peri::new_unchecked(Fake) };
+        ManuallyDrop::new(Venc { peri, mode })
+    }
+
+    /// For the tests that encode: they share the status of the interrupt handler.
+    fn encoder() -> MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        let guard = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        STATUS.store(0, Ordering::Relaxed);
+        guard
+    }
+
+    fn irq(status: u32) {
+        STATUS.fetch_or(status | 1, Ordering::Release);
+    }
+
+    fn poll<F: Future>(f: Pin<&mut F>) -> Poll<F::Output> {
+        f.poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    /// The output of a future that has nothing to wait for.
+    fn now<F: Future>(f: F) -> F::Output {
+        match poll(pin!(f)) {
+            Poll::Ready(r) => r,
+            Poll::Pending => panic!("it waits"),
+        }
+    }
+
+    /// `len` bytes at a multiple of 32.
+    fn buffer(len: usize) -> &'static mut [u8] {
+        #[repr(align(32))]
+        #[derive(Clone)]
+        struct Line(#[allow(dead_code)] [u8; 32]);
+        let lines = std::vec![Line([0xA5; 32]); len.div_ceil(32)].leak();
+        unsafe { core::slice::from_raw_parts_mut(lines.as_mut_ptr().cast(), len) }
+    }
+
+    fn addr(buf: &[u8]) -> u32 {
+        buf.as_ptr() as u32
+    }
+
+    /// 9 x 6 macroblocks.
+    const SMALL: H264Config = H264Config {
+        width: 144,
+        height: 96,
+        fps_num: 30,
+        fps_den: 1,
+        qp: 26,
+        intra_qp_delta: -3,
+        entropy: Entropy::Cavlc,
+    };
+
+    fn mode(cfg: H264Config) -> H264Mode<'static> {
+        let len = H264Mode::buffer_len(cfg.width, cfg.height, cfg.entropy);
+        H264Mode::new(cfg, buffer(len), false).unwrap()
+    }
+
+    fn nv12() -> Picture<'static> {
+        Picture::Nv12 {
+            y: buffer(144 * 96),
+            uv: buffer(144 * 48),
+        }
+    }
+
+    /// Encode a frame which the encoder ends with `status`, after `bytes` of output from the
+    /// word it started in.
+    fn encode(
+        venc: &mut Venc<'static, Fake, H264Mode<'static>>,
+        kind: FrameType,
+        dst: &mut [u8],
+        bytes: u32,
+        status: u32,
+    ) -> Result<usize, Error> {
+        let mut f = pin!(venc.encode(nv12(), kind, dst));
+        assert!(poll(f.as_mut()).is_pending());
+        let regs = Fake::regs();
+        assert!(regs.swreg14().read().enable());
+        regs.strm_buf_limit().write_value(bytes * 8);
+        irq(status);
+        match poll(f) {
+            Poll::Ready(r) => r,
+            Poll::Pending => panic!("the frame goes on"),
+        }
+    }
+
+    /// The NAL units of a byte stream: header byte and RBSP, without emulation prevention.
+    fn nals(stream: &[u8]) -> Vec<(u8, Vec<u8>)> {
+        let mut out: Vec<(u8, Vec<u8>)> = Vec::new();
+        let mut i = 0;
+        while i < stream.len() {
+            if stream[i..].starts_with(&[0, 0, 0, 1]) {
+                out.push((stream[i + 4], Vec::new()));
+                i += 5;
+            } else if stream[..i].ends_with(&[0, 0]) && stream[i] == 3 {
+                i += 1;
+            } else {
+                out.last_mut().unwrap().1.push(stream[i]);
+                i += 1;
+            }
+        }
+        out
+    }
+
+    struct Reader<'a>(&'a [u8], usize);
+
+    impl Reader<'_> {
+        fn u(&mut self, n: usize) -> u32 {
+            (0..n).fold(0, |v, _| {
+                let bit = self.0[self.1 / 8] >> (7 - self.1 % 8) & 1;
+                self.1 += 1;
+                v << 1 | bit as u32
+            })
+        }
+
+        fn ue(&mut self) -> u32 {
+            let mut zeros = 0;
+            while self.u(1) == 0 {
+                zeros += 1;
+            }
+            (1 << zeros | self.u(zeros)) - 1
+        }
+
+        fn se(&mut self) -> i32 {
+            let v = self.ue() as i32;
+            if v % 2 == 0 { -(v / 2) } else { v / 2 + 1 }
+        }
+
+        /// Whether only the trailing bits are left.
+        fn ends(&mut self) -> bool {
+            let stop = self.u(1) == 1;
+            let zeros = self.0.len() * 8 - self.1;
+            stop && zeros < 8 && self.u(zeros) == 0
+        }
+    }
+
+    #[derive(PartialEq, Debug)]
+    struct Sps {
+        profile: u32,
+        constraints: u32,
+        level: u32,
+        width: u32,
+        height: u32,
+        tick: u32,
+        time_scale: u32,
+    }
+
+    /// Read an SPS as a decoder does (H.264 7.3.2.1.1 and E.1.1).
+    fn read_sps(rbsp: &[u8]) -> Sps {
+        let r = &mut Reader(rbsp, 0);
+        let (profile, constraints, level) = (r.u(8), r.u(8), r.u(8));
+        assert_eq!(r.ue(), 0);
+        if profile == 100 {
+            // 4:2:0 with 8 bits, no bypass and scaling matrices.
+            assert_eq!([r.ue(), r.ue(), r.ue(), r.u(1), r.u(1)], [1, 0, 0, 0, 0]);
+        }
+        assert_eq!(r.ue() + 4, 16); // bits of frame_num
+        assert_eq!(r.ue(), 2); // pic_order_cnt_type
+        assert_eq!([r.ue(), r.u(1)], [1, 0]); // one reference frame, no gaps
+        let (mb_w, mb_h) = (r.ue() + 1, r.ue() + 1);
+        assert_eq!([r.u(1), r.u(1)], [1, 1]); // frames only, direct_8x8_inference
+        let crop = match r.u(1) {
+            0 => [0; 4],
+            _ => [r.ue(), r.ue(), r.ue(), r.ue()],
+        };
+        assert_eq!([crop[0], crop[2]], [0, 0]); // left and top
+        assert_eq!([r.u(1), r.u(4), r.u(1)], [1, 0, 1]); // VUI, of which the timing
+        let (tick, time_scale) = (r.u(32), r.u(32));
+        assert_eq!([r.u(1), r.u(3), r.u(1), r.u(1)], [1, 0, 1, 1]);
+        assert_eq!([r.ue(), r.ue(), r.ue(), r.ue(), r.ue(), r.ue()], [0, 0, 9, 7, 0, 1]);
+        assert!(r.ends());
+        Sps {
+            profile,
+            constraints,
+            level,
+            width: mb_w * 16 - 2 * crop[1],
+            height: mb_h * 16 - 2 * crop[3],
+            tick,
+            time_scale,
+        }
+    }
+
+    #[derive(PartialEq, Debug)]
+    struct Pps {
+        cabac: u32,
+        qp: i32,
+        chroma_qp_offset: i32,
+        constrained_intra: u32,
+        transform_8x8: Option<u32>,
+    }
+
+    /// Read a PPS (H.264 7.3.2.2), whose optional part follows with `high`.
+    fn read_pps(rbsp: &[u8], high: bool) -> Pps {
+        let r = &mut Reader(rbsp, 0);
+        assert_eq!([r.ue(), r.ue()], [0, 0]);
+        let cabac = r.u(1);
+        assert_eq!([r.u(1), r.ue(), r.ue(), r.ue(), r.u(1), r.u(2)], [0; 6]);
+        let qp = 26 + r.se();
+        assert_eq!(r.se(), 0);
+        let chroma_qp_offset = r.se();
+        assert_eq!(r.u(1), 1); // the slices carry the deblocking parameters
+        let constrained_intra = r.u(1);
+        assert_eq!(r.u(1), 0);
+        let transform_8x8 = high.then(|| {
+            let on = r.u(1);
+            assert_eq!(r.u(1), 0);
+            assert_eq!(r.se(), chroma_qp_offset);
+            on
+        });
+        assert!(r.ends());
+        Pps {
+            cabac,
+            qp,
+            chroma_qp_offset,
+            constrained_intra,
+            transform_8x8,
+        }
+    }
+
+    #[test]
+    fn exp_golomb_codes() {
+        // H.264 tables 9-2 and 9-3.
+        for (ue, se, code, len) in [
+            (0, 0, 0b1, 1),
+            (1, 1, 0b010, 3),
+            (2, -1, 0b011, 3),
+            (3, 2, 0b00100, 5),
+            (4, -2, 0b00101, 5),
+            (7, 4, 0b0001000, 7),
+        ] {
+            let (mut a, mut b, mut c) = (Bits::new(), Bits::new(), Bits::new());
+            a.ue(ue);
+            b.se(se);
+            c.put(code, len);
+            assert_eq!((a.buf, a.bits), (c.buf, len));
+            assert_eq!((b.buf, b.bits), (c.buf, len));
+        }
+        let mut b = Bits::new();
+        b.put(0b101, 3);
+        b.trailing();
+        assert_eq!(b.bytes(), [0b1011_0000]);
+        // On a byte boundary, a whole byte.
+        b.trailing();
+        assert_eq!(b.bytes(), [0b1011_0000, 0x80]);
+    }
+
+    #[test]
+    fn nal_units_hold_no_start_codes() {
+        let mut dst = [0xFF; 32];
+        let mut w = Writer { dst: &mut dst, at: 0 };
+        w.nal(0x27, &[0, 0, 0, 0, 0, 1, 0, 0, 4, 0, 0, 3]).unwrap();
+        let len = w.at;
+        assert_eq!(
+            dst[..len],
+            [0, 0, 0, 1, 0x27, 0, 0, 3, 0, 0, 3, 0, 1, 0, 0, 4, 0, 0, 3, 3]
+        );
+        for short in 0..len {
+            let mut w = Writer {
+                dst: &mut dst[..short],
+                at: 0,
+            };
+            let r = w.nal(0x27, &[0, 0, 0, 0, 0, 1, 0, 0, 4, 0, 0, 3]);
+            assert_eq!(r, Err(Error::InvalidOutput));
+        }
+    }
+
+    #[test]
+    fn sps_describes_the_stream() {
+        for (width, height, fps_num, fps_den, level) in [
+            (144, 96, 30, 1, 11),
+            (640, 480, 30, 1, 30),
+            (1280, 720, 30000, 1001, 31),
+            (1920, 1080, 25, 1, 40),
+            (134, 98, 1, 3, 10),
+            // The numbers of the timing are full of zeros, which need emulation prevention.
+            (1920, 1088, 0x100, 0x100, 40),
+        ] {
+            for (entropy, transform_8x8, profile, constraints) in [
+                (Entropy::Cavlc, false, 66, 0xE0),
+                (Entropy::Cabac, false, 77, 0x40),
+                (Entropy::Cavlc, true, 100, 0),
+                (Entropy::Cabac, true, 100, 0),
+            ] {
+                let mut m = mode(H264Config {
+                    width,
+                    height,
+                    fps_num,
+                    fps_den,
+                    entropy,
+                    ..SMALL
+                });
+                m.opts.transform_8x8 = transform_8x8;
+                let mut dst = [0; 128];
+                let len = m.headers(&mut dst).unwrap();
+                let nals = nals(&dst[..len]);
+                assert_eq!([nals[0].0, nals[1].0], [0x27, 0x28]);
+                assert_eq!(nals.len(), 2);
+                assert_eq!(
+                    read_sps(&nals[0].1),
+                    Sps {
+                        profile,
+                        constraints,
+                        level,
+                        width: width as u32,
+                        height: height as u32,
+                        tick: fps_den,
+                        time_scale: 2 * fps_num,
+                    }
+                );
+                assert_eq!(m.headers(&mut dst[..len - 1]), Err(Error::InvalidOutput));
+            }
+        }
+    }
+
+    #[test]
+    fn pps_describes_the_options() {
+        for qp in [3, 26, 51] {
+            for chroma_qp_offset in [-12, 0, 2, 12] {
+                for (entropy, constrained_intra, transform_8x8) in [
+                    (Entropy::Cavlc, false, false),
+                    (Entropy::Cabac, true, false),
+                    (Entropy::Cabac, false, true),
+                ] {
+                    let mut m = mode(H264Config { qp, entropy, ..SMALL });
+                    m.opts.chroma_qp_offset = chroma_qp_offset;
+                    m.opts.constrained_intra = constrained_intra;
+                    m.opts.transform_8x8 = transform_8x8;
+                    let mut dst = [0; 128];
+                    let len = m.headers(&mut dst).unwrap();
+                    assert_eq!(
+                        read_pps(&nals(&dst[..len])[1].1, transform_8x8),
+                        Pps {
+                            cabac: (entropy == Entropy::Cabac) as u32,
+                            qp: qp as i32,
+                            chroma_qp_offset: chroma_qp_offset as i32,
+                            constrained_intra: constrained_intra as u32,
+                            transform_8x8: transform_8x8.then_some(1),
+                        }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn level_allows_the_stream() {
+        for (w, h, fps, expected) in [
+            (11, 9, 15, Some(10)),
+            (11, 9, 16, Some(11)),
+            (40, 30, 30, Some(30)),
+            (80, 45, 30, Some(31)),
+            (80, 45, 60, Some(32)),
+            (120, 68, 30, Some(40)),
+            (120, 68, 60, Some(42)),
+            (120, 307, 26, Some(51)),
+            (120, 308, 1, None),
+            (120, 68, u32::MAX, None),
+            // 1800 macroblocks fit level 3.1, but not in a column of 200.
+            (9, 200, 1, Some(32)),
+        ] {
+            assert_eq!(level(w, h, fps), expected, "{w}x{h} at {fps}");
+        }
+    }
+
+    #[test]
+    fn config_is_checked() {
+        let try_new = |cfg: H264Config| H264Mode::new(cfg, buffer(8 << 20), false).map(|m| (m.mb_w, m.mb_h));
+        assert_eq!(try_new(SMALL), Ok((9, 6)));
+        assert_eq!(
+            try_new(H264Config {
+                width: 132,
+                height: 98,
+                ..SMALL
+            }),
+            Ok((9, 7))
+        );
+        for cfg in [
+            H264Config { width: 130, ..SMALL },
+            H264Config { width: 145, ..SMALL },
+            H264Config { width: 1922, ..SMALL },
+            H264Config { height: 94, ..SMALL },
+            H264Config { height: 97, ..SMALL },
+            H264Config { height: 8178, ..SMALL },
+            // Too large for any level.
+            H264Config {
+                width: 1920,
+                height: 4928,
+                fps_num: 1,
+                ..SMALL
+            },
+            H264Config { fps_num: 0, ..SMALL },
+            H264Config {
+                fps_num: 1 << 31,
+                fps_den: 1 << 31,
+                ..SMALL
+            },
+            H264Config { fps_den: 0, ..SMALL },
+            H264Config { qp: 52, ..SMALL },
+            H264Config { qp: 2, ..SMALL },
+            H264Config {
+                qp: 50,
+                intra_qp_delta: 2,
+                ..SMALL
+            },
+        ] {
+            assert_eq!(try_new(cfg), Err(Error::InvalidConfig), "{cfg:?}");
+        }
+        // The IDR frames' QP is `qp` in an encoder of them only.
+        let cfg = intra_config(H264Config { qp: 2, ..SMALL });
+        assert_eq!((cfg.qp, cfg.intra_qp_delta), (2, 0));
+    }
+
+    #[test]
+    fn buffers_are_split_without_overlap() {
+        for entropy in [Entropy::Cavlc, Entropy::Cabac] {
+            for intra in [false, true] {
+                let cfg = H264Config { entropy, ..SMALL };
+                let tables = if entropy == Entropy::Cabac { CABAC_TABLE_LEN } else { 0 };
+                let mbs = 9 * 6;
+                let info = (mbs * 48usize).next_multiple_of(32);
+                let (rec, len) = match intra {
+                    false => (mbs * 768, H264Mode::buffer_len(144, 96, entropy)),
+                    true => (0, H264Mode::intra_buffer_len(144, 96, entropy)),
+                };
+                assert_eq!(len, rec + info + tables);
+
+                let buf = buffer(len + 32);
+                let base = addr(buf);
+                let (short, unaligned) = (len - 1, 8..len + 8);
+                assert_eq!(
+                    H264Mode::new(cfg, &mut buf[..short], intra).err(),
+                    Some(Error::InvalidBuffer)
+                );
+                assert_eq!(
+                    H264Mode::new(cfg, &mut buf[unaligned], intra).err(),
+                    Some(Error::InvalidBuffer)
+                );
+                let m = H264Mode::new(cfg, buf, intra).unwrap();
+                if !intra {
+                    // Both lumas, then both chromas, half as large.
+                    let at = |n: usize| base + (mbs * n) as u32;
+                    assert_eq!(m.rec, [(at(0), at(512)), (at(256), at(640))]);
+                }
+                assert_eq!(m.mb_info, base + rec as u32);
+                if entropy == Entropy::Cabac {
+                    assert_eq!(m.cabac_ctx, base + (rec + info) as u32);
+                }
+                assert!(buf[..rec].iter().all(|&b| b == 0xA5));
+                assert!(buf[rec..rec + info].iter().all(|&b| b == 0));
+                assert!(buf[len..].iter().all(|&b| b == 0xA5));
+            }
+        }
+    }
+
+    #[test]
+    fn cabac_contexts_of_every_qp() {
+        let mut dst = std::vec![0xFF; CABAC_TABLE_LEN];
+        cabac_tables(&mut dst);
+        // In 64-bit big-endian words.
+        let ctx = |qp: usize, p: usize, i: usize| dst[((qp * 2 + p) * 464 + i) ^ 7];
+        // By hand: context 0 with (m, n) = (20, -15), and 60, mb_qp_delta, with (0, 41).
+        assert_eq!(ctx(0, 0, 0), (63 - 1) << 1);
+        assert_eq!(ctx(26, 0, 0), (63 - 17) << 1);
+        assert_eq!(ctx(51, 0, 0), (63 - 48) << 1);
+        assert_eq!(ctx(26, 0, 60), (63 - 41) << 1);
+        // Context 7, (-23, 104): a valMPS of 1 at low QPs.
+        assert_eq!(ctx(0, 0, 7), (104 - 64) << 1 | 1);
+        assert_eq!(ctx(51, 0, 7), (63 - 30) << 1);
+        // The shifts round down: (-28 * 1) >> 4 is -2.
+        assert_eq!(ctx(1, 0, 6), (125 - 64) << 1 | 1);
+        for qp in 0..52 {
+            for i in 0..460 {
+                assert!(ctx(qp, 0, i) >> 1 <= 62 && ctx(qp, 1, i) >> 1 <= 62);
+                // The SI and I contexts are the same in both kinds of slices.
+                assert!(i >= 11 || ctx(qp, 0, i) == ctx(qp, 1, i));
+            }
+        }
+        assert!((0..104).all(|t| (460..464).all(|i| dst[(t * 464 + i) ^ 7] == 0xFF)));
+    }
+
+    #[test]
+    fn motion_vector_costs() {
+        let bytes = |t: &[u32; 32]| t.iter().flat_map(|v| v.to_be_bytes()).collect::<Vec<_>>();
+        for (n, cost) in bytes(&DMV_PENALTY).into_iter().enumerate() {
+            let exact = (4.0 * (24.0 * n as f64).sqrt() + 1.0) / 2.0;
+            assert_eq!(cost, exact as u8, "{n}");
+        }
+        for (n, cost) in bytes(&DMV_QPEL_PENALTY).into_iter().enumerate() {
+            let mut b = Bits::new();
+            b.se(n as i32);
+            assert_eq!(cost as usize, b.bits, "{n}");
+        }
+        for qp in 0..52 {
+            let slice_qp = qp as i8 + slice_qp_offset(qp);
+            assert_eq!(slice_qp, (qp as i8).clamp(15, 36));
+        }
+    }
+
+    #[test]
+    fn input_picture() {
+        let (w, h) = (148, 98);
+        let px = 160 * 98;
+        let (y, u, v) = (buffer(px * 2), buffer(px / 2), buffer(px / 4));
+        let input = |p| input_regs(w, h, p).map(|i| (i.bases, i.swreg15.input_format()));
+        assert_eq!(input(Picture::Yuyv(y)), Ok(([addr(y), 0, 0], 2)));
+        assert_eq!(input(Picture::Uyvy(y)), Ok(([addr(y), 0, 0], 3)));
+        assert_eq!(input(Picture::Nv12 { y, uv: u }), Ok(([addr(y), addr(u), 0], 1)));
+        assert_eq!(input(Picture::I420 { y, u, v }), Ok(([addr(y), addr(u), addr(v)], 0)));
+
+        let short = |p: &'static [u8]| &p[..p.len() - 1];
+        let (y, u, v): (&'static [u8], &'static [u8], &'static [u8]) = (y, u, v);
+        for p in [
+            Picture::Yuyv(short(y)),
+            Picture::Uyvy(&y[4..]),
+            Picture::Nv12 { y: &y[..px - 1], uv: u },
+            Picture::Nv12 { y, uv: short(u) },
+            Picture::I420 { y, u, v: short(v) },
+            Picture::I420 { y, u: &u[4..], v },
+        ] {
+            assert_eq!(input(p), Err(Error::InvalidInput));
+        }
+
+        // Fill up to whole macroblocks: 12 columns, in fours, and 14 rows.
+        let i = input_regs(w, h, Picture::Yuyv(y)).unwrap().swreg15;
+        assert_eq!((i.row_length(), i.x_fill(), i.y_fill()), (160, 3, 14));
+        let i = input_regs(144, 96, Picture::Yuyv(y)).unwrap().swreg15;
+        assert_eq!((i.row_length(), i.x_fill(), i.y_fill()), (144, 0, 0));
+    }
+
+    #[test]
+    fn stream_starts_in_the_word_that_holds_the_end_of_the_header() {
+        let regs = Fake::regs();
+        let dst = buffer(1024 + 8);
+        for (i, b) in dst.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        stream_registers(regs, dst, 43).unwrap();
+        assert_eq!(regs.base_stream().read(), addr(dst) + 40);
+        assert_eq!(regs.strm_hdr_rem1().read(), 0x28292A00);
+        assert_eq!(regs.strm_hdr_rem2().read(), 0);
+        assert_eq!(regs.swreg37().read().start_offset(), 24);
+        stream_registers(regs, dst, 47).unwrap();
+        assert_eq!(regs.strm_hdr_rem1().read(), 0x28292A2B);
+        assert_eq!(regs.strm_hdr_rem2().read(), 0x2C2D2E00);
+        assert_eq!(regs.swreg37().read().start_offset(), 56);
+
+        // It never writes past the last whole cache line, and needs some room.
+        for len in 0..dst.len() {
+            for header in [0, 43, 48] {
+                match stream_registers(regs, &dst[..len], header.min(len)) {
+                    Ok(()) => {
+                        let end = header / 8 * 8 + regs.strm_buf_limit().read() as usize * 8;
+                        assert!(end <= len / 32 * 32, "{len} {header}");
+                    }
+                    Err(e) => {
+                        assert_eq!(e, Error::InvalidOutput);
+                        assert!(len < header + 128 + 32);
+                    }
+                }
+            }
+        }
+
+        regs.strm_buf_limit().write_value(100 * 8);
+        assert_eq!(stream_len(regs, dst, 40), 140);
+    }
+
+    #[test]
+    fn jpeg_quantizers() {
+        for q in 1..=255 {
+            let r = round_quant(q);
+            assert!(r >= q || r == 248);
+            let step = match r {
+                0..=32 => 1,
+                33..=64 => 2,
+                65..=128 => 4,
+                _ => 8,
+            };
+            assert_eq!(r % step, 0);
+            assert!(r - q.min(r) < step);
+        }
+        // In pairs of columns, the upper four rows of each, then the lower four.
+        let table: [u8; 64] = core::array::from_fn(|i| i as u8);
+        let words = quant_words(&table);
+        assert_eq!(words[0], u32::from_be_bytes([0, 8, 16, 24]));
+        assert_eq!(words[1], u32::from_be_bytes([1, 9, 17, 25]));
+        assert_eq!(words[2], u32::from_be_bytes([32, 40, 48, 56]));
+        assert_eq!(words[3], u32::from_be_bytes([33, 41, 49, 57]));
+        assert_eq!(words[4], u32::from_be_bytes([2, 10, 18, 26]));
+        assert_eq!(words[15], u32::from_be_bytes([39, 47, 55, 63]));
+    }
+
+    #[test]
+    fn jpeg_picture() {
+        let _guard = encoder();
+        let mut venc = venc(JpegMode { _private: () });
+        let regs = Fake::regs();
+        let cfg = JpegConfig {
+            width: 100,
+            height: 34,
+            quality: 10,
+        };
+        let pic = Picture::Yuyv(buffer(112 * 34 * 2));
+        let dst = buffer(4096);
+        let dst_at = addr(dst);
+        let len = {
+            let mut f = pin!(venc.encode(pic, &cfg, dst));
+            assert!(poll(f.as_mut()).is_pending());
+            let w = regs.swreg14().read();
+            assert_eq!(
+                (w.enable(), w.encoding_mode(), w.picture_type(), w.width(), w.height()),
+                (true, 2, 1, 7, 3)
+            );
+            regs.strm_buf_limit().write_value(200 * 8);
+            irq(FRAME_READY);
+            now(f).unwrap()
+        };
+        let start = (regs.base_stream().read() - dst_at) as usize;
+        assert_eq!(len, start + 200);
+        // The tables of the header are those in the registers.
+        let mut dqt = dst.windows(4).enumerate().filter(|(_, w)| *w == [0xFF, 0xDB, 0, 0x43]);
+        // The zigzag order starts (0, 0), (0, 1), (1, 0), and ends (7, 7).
+        for reg in [
+            |i| Fake::regs().jpeg_quant_luma(i),
+            |i| Fake::regs().jpeg_quant_chroma(i),
+        ] {
+            let at = dqt.next().unwrap().0 + 5;
+            let word = |i: usize| reg(i).read().to_be_bytes();
+            assert_eq!(
+                [dst[at], dst[at + 1], dst[at + 2], dst[at + 63]],
+                [word(0)[0], word(1)[0], word(0)[1], word(15)[3]]
+            );
+            assert!((0..64).all(|i| round_quant(dst[at + i]) == dst[at + i]));
+        }
+        let sof = dst.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();
+        assert_eq!(dst[sof + 5..sof + 9], [0, 34, 0, 100]);
+
+        for bad in [
+            JpegConfig { width: 92, ..cfg },
+            JpegConfig { width: 102, ..cfg },
+            JpegConfig { width: 1924, ..cfg },
+            JpegConfig { height: 30, ..cfg },
+            JpegConfig { height: 35, ..cfg },
+            JpegConfig { height: 8178, ..cfg },
+            JpegConfig { quality: 0, ..cfg },
+            JpegConfig { quality: 101, ..cfg },
+        ] {
+            assert_eq!(now(venc.encode(pic, &bad, dst)), Err(Error::InvalidConfig));
+        }
+        assert_eq!(now(venc.encode(pic, &cfg, &mut dst[8..])), Err(Error::InvalidOutput));
+        assert_eq!(now(venc.encode(pic, &cfg, &mut dst[..608])), Err(Error::InvalidOutput));
+    }
+
+    #[test]
+    fn frames_follow_each_other() {
+        let _guard = encoder();
+        let mut venc = venc(mode(SMALL));
+        let regs = Fake::regs();
+        let dst = buffer(4096);
+        let [a, b] = venc.mode.rec;
+        let mut headers = [0; 128];
+        let header = venc.headers(&mut headers).unwrap();
+
+        // (asked for, encoded, frame_num, idr_pic_id, reference, reconstructed)
+        use FrameType::{Idr, P};
+        for (i, (asked, kind, frame_num, idr_pic_id, reference, rec)) in [
+            (P, Idr, 0, 0, b, a),
+            (P, P, 1, 1, a, b),
+            (P, P, 2, 1, b, a),
+            (Idr, Idr, 0, 1, a, b),
+            (P, P, 1, 2, b, a),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let len = encode(&mut venc, asked, dst, 100, FRAME_READY).unwrap();
+            let start = match kind {
+                Idr => {
+                    assert_eq!(dst[..header], headers[..header]);
+                    header & !7
+                }
+                P => 0,
+            };
+            assert_eq!(len, start + 100);
+            assert_eq!(regs.swreg14().read().picture_type(), (kind == Idr) as u8, "{i}");
+            assert_eq!(regs.swreg17().read().frame_num(), frame_num);
+            assert_eq!(regs.swreg16().read().idr_pic_id(), idr_pic_id);
+            assert_eq!(regs.swreg27().read().qp(), if kind == Idr { 23 } else { 26 });
+            assert_eq!((regs.base_ref_lum().read(), regs.base_ref_chr().read()), reference);
+            assert_eq!((regs.base_rec_lum().read(), regs.base_rec_chr().read()), rec);
+            assert_eq!(regs.base_mv_write().read(), venc.mode.mb_info);
+        }
+
+        // Numbers wrap: frame_num at 16 bits, idr_pic_id at 4.
+        venc.mode.frame_num = 0xFFFF;
+        venc.mode.idr_pic_id = 15;
+        encode(&mut venc, P, dst, 100, FRAME_READY).unwrap();
+        assert_eq!(regs.swreg17().read().frame_num(), 0xFFFF);
+        assert_eq!(venc.mode.frame_num, 0);
+        encode(&mut venc, Idr, dst, 100, FRAME_READY).unwrap();
+        assert_eq!(venc.mode.idr_pic_id, 0);
+    }
+
+    #[test]
+    fn idr_frames_only() {
+        let _guard = encoder();
+        let len = H264Mode::intra_buffer_len(144, 96, Entropy::Cavlc);
+        let mode = H264Mode::new(intra_config(SMALL), buffer(len), true).unwrap();
+        let mut venc = venc(mode);
+        for id in 0..3 {
+            encode(&mut venc, FrameType::P, buffer(4096), 100, FRAME_READY).unwrap();
+            let w = Fake::regs().swreg14().read();
+            assert_eq!((w.picture_type(), w.rec_write_disable()), (1, true));
+            assert_eq!(Fake::regs().swreg16().read().idr_pic_id(), id);
+            assert_eq!(Fake::regs().swreg27().read().qp(), 26);
+        }
+    }
+
+    #[test]
+    fn a_failed_frame_makes_the_next_an_idr_frame() {
+        let _guard = encoder();
+        let mut venc = venc(mode(SMALL));
+        let dst = buffer(4096);
+        for (status, error) in [
+            (BUS_ERROR, Error::BusError),
+            (TIMEOUT, Error::Timeout),
+            (BUFFER_FULL, Error::OutputFull),
+            // An error with the end of the frame is one.
+            (BUFFER_FULL | FRAME_READY, Error::OutputFull),
+        ] {
+            encode(&mut venc, FrameType::P, dst, 100, FRAME_READY).unwrap();
+            assert!(!venc.mode.need_idr);
+            let r = encode(&mut venc, FrameType::P, dst, 100, status);
+            assert_eq!(r, Err(error));
+            // It is stopped.
+            assert!(!Fake::regs().swreg14().read().enable());
+            encode(&mut venc, FrameType::P, dst, 100, FRAME_READY).unwrap();
+            assert_eq!(Fake::regs().swreg14().read().picture_type(), 1);
+        }
+        assert_eq!(
+            now(venc.encode(nv12(), FrameType::P, &mut dst[8..])),
+            Err(Error::InvalidOutput)
+        );
+        // The frame is dropped before it ends.
+        {
+            let mut f = pin!(venc.encode(nv12(), FrameType::P, dst));
+            assert!(poll(f.as_mut()).is_pending());
+        }
+        assert!(!Fake::regs().swreg14().read().enable());
+    }
+
+    #[test]
+    fn qp_between_frames() {
+        let _guard = encoder();
+        let mut venc = venc(mode(SMALL));
+        let dst = buffer(4096);
+        encode(&mut venc, FrameType::Idr, dst, 100, FRAME_READY).unwrap();
+        for qp in [2, 52] {
+            assert_eq!(venc.set_qp(qp), Err(Error::InvalidConfig));
+        }
+        venc.set_qp(40).unwrap();
+        assert_eq!(venc.qp(), 40);
+        encode(&mut venc, FrameType::P, dst, 100, FRAME_READY).unwrap();
+        assert_eq!(Fake::regs().swreg27().read().qp(), 40);
+        // The PPS keeps the first one.
+        assert_eq!(Fake::regs().swreg16().read().pic_init_qp(), 26);
+        encode(&mut venc, FrameType::Idr, dst, 100, FRAME_READY).unwrap();
+        assert_eq!(Fake::regs().swreg27().read().qp(), 37);
+        assert_eq!(read_pps(&nals(&dst[..headers_len()])[1].1, false).qp, 26);
+    }
+
+    #[test]
+    fn statistics_of_the_last_frame() {
+        let _guard = encoder();
+        let mut venc = venc(mode(SMALL));
+        let dst = buffer(4096);
+        {
+            let mut f = pin!(venc.encode(nv12(), FrameType::Idr, dst));
+            assert!(poll(f.as_mut()).is_pending());
+            let regs = Fake::regs();
+            regs.swreg25().modify(|w| w.set_qp_sum(54 * 23 / 2));
+            regs.squared_error().write_value(1234);
+            regs.swreg38().write(|w| w.set_mad_count(5));
+            regs.swreg237().modify(|w| w.set_mad_count2(6));
+            regs.swreg238().modify(|w| w.set_mad_count3(7));
+            irq(FRAME_READY);
+            now(f).unwrap();
+        }
+        assert_eq!(
+            venc.frame_stats(),
+            FrameStats {
+                mbs: 54,
+                qp_sum: 54 * 23,
+                squared_error: 1234,
+                low_mad_mbs: 18,
+            }
+        );
+    }
+
+    #[test]
+    fn options_are_checked() {
+        let ok = H264Options::default();
+        assert!(ok.is_valid());
+        for bad in [
+            H264Options { deblock_alpha: 7, ..ok },
+            H264Options { deblock_beta: -7, ..ok },
+            H264Options {
+                chroma_qp_offset: 13,
+                ..ok
+            },
+            H264Options {
+                roi: [None, Some((MbArea::default(), 16))],
+                ..ok
+            },
+            H264Options { mb_qp_range: 16, ..ok },
+            H264Options { mad_qp_delta: 8, ..ok },
+            H264Options { mad_qp_delta: -9, ..ok },
+            H264Options {
+                mad_threshold: 64,
+                ..ok
+            },
+        ] {
+            let mut venc = venc(mode(SMALL));
+            assert_eq!(venc.set_options(bad), Err(Error::InvalidConfig));
+            assert_eq!(*venc.options(), ok);
+        }
+        // Only what the SPS and PPS hold needs an IDR frame.
+        for (opts, idr) in [
+            (ok, false),
+            (
+                H264Options {
+                    deblocking: Deblocking::Off,
+                    deblock_alpha: 0,
+                    ..ok
+                },
+                false,
+            ),
+            (
+                H264Options {
+                    quarter_pel: false,
+                    cir_interval: 7,
+                    mb_qp_range: 3,
+                    ..ok
+                },
+                false,
+            ),
+            (
+                H264Options {
+                    chroma_qp_offset: 0,
+                    ..ok
+                },
+                true,
+            ),
+            (
+                H264Options {
+                    constrained_intra: true,
+                    ..ok
+                },
+                true,
+            ),
+            (
+                H264Options {
+                    transform_8x8: true,
+                    ..ok
+                },
+                true,
+            ),
+        ] {
+            let mut venc = venc(mode(SMALL));
+            venc.mode.need_idr = false;
+            venc.set_options(opts).unwrap();
+            assert_eq!(venc.mode.need_idr, idr, "{opts:?}");
+        }
+        let mut venc = venc(mode(SMALL));
+        assert_eq!(venc.set_slice_rows(128), Err(Error::InvalidConfig));
+        venc.set_slice_rows(127).unwrap();
+    }
+
+    /// The registers of a P frame with `opts`, at QP `qp`.
+    fn registers(opts: H264Options, entropy: Entropy, qp: u8) -> Regs {
+        let mut m = mode(H264Config { entropy, ..SMALL });
+        m.opts = opts;
+        m.frame_registers(Fake::regs(), FrameType::P, qp);
+        Fake::regs()
+    }
+
+    #[test]
+    fn options_in_the_registers() {
+        let ok = H264Options::default();
+        let regs = registers(ok, Entropy::Cavlc, 26);
+        let w = regs.swreg16().read();
+        assert_eq!((w.slice_alpha(), w.slice_beta(), w.chroma_qp()), (0xE, 3, 2));
+        let w = regs.swreg18().read();
+        assert_eq!((w.deblocking(), w.transform8x8(), w.disable_qpmv()), (0, false, false));
+        assert_eq!(w.0 >> 18 & 1, 0);
+        let w = regs.swreg27().read();
+        assert_eq!((w.min_qp(), w.qp(), w.max_qp()), (26, 26, 26));
+        assert_eq!(regs.swreg57().read().0, 0);
+        assert_eq!(regs.swreg410().read().mbrc_enable(), 0);
+        // Areas that are off lie outside of the picture.
+        for area in [regs.swreg56().read().0, regs.roi(0).read().0, regs.roi(1).read().0] {
+            assert_eq!(area, 0xFFFF_FFFF);
+        }
+
+        let area = MbArea {
+            left: 1,
+            top: 2,
+            right: 5,
+            bottom: 9,
+        };
+        let opts = H264Options {
+            deblocking: Deblocking::OffAtSliceEdges,
+            chroma_qp_offset: -1,
+            constrained_intra: true,
+            transform_8x8: true,
+            quarter_pel: false,
+            cir_interval: 11,
+            cir_start: 4,
+            intra_area: Some(area),
+            roi: [Some((area, 6)), Some((MbArea { right: 1, ..area }, 15))],
+            ..ok
+        };
+        let regs = registers(opts, Entropy::Cabac, 10);
+        let w = regs.swreg16().read();
+        assert_eq!((w.constr_ip(), w.chroma_qp()), (true, 0x1F));
+        let w = regs.swreg18().read();
+        assert_eq!((w.deblocking(), w.transform8x8(), w.disable_qpmv()), (2, true, true));
+        assert_eq!(w.0 >> 18 & 1, 1);
+        let w = regs.swreg57().read();
+        assert_eq!((w.cir_interval(), w.cir_start()), (11, 4));
+        // The last column and row, not those after.
+        assert_eq!(regs.swreg56().read().0, 0x01_04_02_08);
+        assert_eq!(regs.roi(0).read().0, 0x01_04_02_08);
+        // An empty area is off.
+        assert_eq!(regs.roi(1).read().0, 0xFFFF_FFFF);
+        // No QP below 0, which would wrap.
+        let w = regs.swreg62().read();
+        assert_eq!((w.roi1_delta_qp(), w.roi2_delta_qp()), (6, 10));
+        assert_eq!(regs.swreg27().read().min_qp(), 0);
+    }
+
+    #[test]
+    fn macroblock_qps_stay_in_range() {
+        let ok = H264Options {
+            mad_threshold: 40,
+            ..Default::default()
+        };
+        // (QP, range of the rate control, change of flat macroblocks) -> (min, max, change)
+        for (qp, mb_qp_range, mad_qp_delta, min, max, delta) in [
+            (26, 4, 0, 22, 30, 0),
+            (26, 0, 5, 26, 31, 5),
+            (26, 0, -5, 21, 26, -5),
+            (26, 3, -5, 21, 29, -5),
+            (2, 6, -8, 0, 8, -2),
+            (49, 6, 7, 43, 51, 2),
+        ] {
+            let opts = H264Options {
+                mb_qp_range,
+                mad_qp_delta,
+                ..ok
+            };
+            let regs = registers(opts, Entropy::Cavlc, qp);
+            let w = regs.swreg27().read();
+            assert_eq!((w.min_qp(), w.max_qp()), (min, max), "{opts:?} at {qp}");
+            // The same change at each threshold, four bits signed.
+            let delta = (delta as u8) & 0xF;
+            let (a, b, c) = (regs.swreg25().read(), regs.swreg237().read(), regs.swreg238().read());
+            assert_eq!((a.mad_threshold(), a.mad_qp_delta()), (40, delta));
+            assert_eq!((b.mad_threshold2(), b.mad_qp_delta2() & 0xF), (20, delta));
+            assert_eq!((c.mad_threshold3(), c.mad_qp_delta3() & 0xF), (10, delta));
+            assert_eq!(regs.swreg410().read().mbrc_enable(), (mb_qp_range > 0) as u8);
+        }
+    }
+
+    fn ring(depth: u16) -> Nv12Ring<'static> {
+        let (y, uv) = (Nv12Ring::y_len(144, depth), Nv12Ring::uv_len(144, depth));
+        assert_eq!((y, uv), (144 * 32 * depth as usize, 144 * 16 * depth as usize));
+        Nv12Ring::new(buffer(y), buffer(uv), depth)
+    }
+
+    /// The encoder has read `rows` of the input.
+    fn read_rows(rows: u16) {
+        Fake::regs().swreg497().modify(|w| w.set_mb_rd_ptr(rows));
+        irq(LOW_LATENCY);
+    }
+
+    fn written_rows() -> (bool, u16) {
+        let w = Fake::regs().swreg497().read();
+        (w.low_latency_en(), w.mb_wr_ptr())
+    }
+
+    #[test]
+    fn input_ring_is_checked() {
+        let _guard = encoder();
+        let mut venc = venc(mode(SMALL));
+        let dst = buffer(4096);
+        let (yl, uvl) = (144 * 32, 144 * 16);
+        for (y, uv, depth, ok) in [
+            (0..yl, 0..uvl, 1, true),
+            (0..yl, 0..uvl, 0, false),
+            (0..yl, 0..uvl, 2, false),
+            (0..yl - 1, 0..uvl, 1, false),
+            (0..yl, 0..uvl - 1, 1, false),
+            (4..yl + 4, 0..uvl, 1, false),
+            (0..yl, 4..uvl + 4, 1, false),
+        ] {
+            let mut ring = Nv12Ring::new(&mut buffer(yl + 8)[y], &mut buffer(uvl + 8)[uv], depth);
+            let r = venc.begin_rows(&mut ring, FrameType::Idr, dst).map(|_| ());
+            assert_eq!(r, if ok { Ok(()) } else { Err(Error::InvalidInput) });
+        }
+    }
+
+    #[test]
+    fn rows_through_a_ring() {
+        let _guard = encoder();
+        let mut venc = venc(mode(SMALL));
+        let mut ring = ring(2);
+        let (y, uv) = (addr(ring.y), addr(ring.uv));
+        let dst = buffer(4096);
+        let mut frame = venc.begin_rows(&mut ring, FrameType::Idr, dst).unwrap();
+        let regs = Fake::regs();
+        assert_eq!((regs.base_in_lum().read(), regs.base_in_cb().read()), (y, uv));
+
+        // Each row into the slot after the last, 16 luma and 8 chroma lines.
+        let fill = async |row: u32, y_row: &mut [u8], uv_row: &mut [u8]| {
+            assert_eq!((y_row.len(), uv_row.len()), (144 * 16, 144 * 8));
+            assert_eq!(addr(y_row), y + row % 4 * 144 * 16);
+            assert_eq!(addr(uv_row), uv + row % 4 * 144 * 8);
+        };
+        for row in 0..4 {
+            // It starts with a full ring.
+            assert!(!regs.swreg14().read().enable());
+            now(frame.push(async |y, uv| fill(row, y, uv).await)).unwrap();
+        }
+        assert!(regs.swreg14().read().enable());
+        // It would time out while it waits for rows.
+        assert!(!regs.swreg14().read().int_timeout());
+        assert_eq!(regs.swreg497().read().low_latency_hw_sync_mb_rows(), 2);
+        assert_eq!(written_rows(), (true, 4));
+
+        {
+            // The ring is full until the encoder has read a row.
+            let mut push = pin!(frame.push_uncached(async |y, uv| fill(4, y, uv).await));
+            assert!(poll(push.as_mut()).is_pending());
+            irq(LOW_LATENCY);
+            assert!(poll(push.as_mut()).is_pending());
+            read_rows(1);
+            now(push).unwrap();
+        }
+        assert_eq!(written_rows(), (true, 5));
+        read_rows(2);
+        now(frame.push(async |y, uv| fill(5, y, uv).await)).unwrap();
+        // The picture has 6.
+        assert_eq!(now(frame.push(async |_, _| panic!())), Err(Error::InvalidInput));
+
+        let start = frame.aligned;
+        assert_eq!(frame.ready(), headers_len());
+        assert!(!frame.is_done());
+        regs.strm_buf_limit().write_value(300 * 8);
+        irq(FRAME_READY);
+        assert_eq!(now(frame.wait_ready()), Ok(start + 300));
+        assert!(frame.is_done());
+        assert_eq!(frame.output().len(), start + 300);
+        assert_eq!(now(frame.finish()), Ok(start + 300));
+        // The next frame's input is whole again.
+        assert_eq!(regs.swreg497().read().0, 0);
+        assert!(!venc.mode.need_idr);
+
+        // `encode_rows` does all of it.
+        let mut rows = Vec::new();
+        let f = venc.encode_rows(&mut ring, FrameType::P, dst, async |row, _, _| rows.push(row));
+        {
+            let mut f = pin!(f);
+            assert!(poll(f.as_mut()).is_pending());
+            read_rows(6);
+            assert!(poll(f.as_mut()).is_pending());
+            regs.strm_buf_limit().write_value(64 * 8);
+            irq(FRAME_READY);
+            assert_eq!(now(f), Ok(64));
+        }
+        assert_eq!(rows, [0, 1, 2, 3, 4, 5]);
+    }
+
+    /// The length of the SPS and PPS for [`SMALL`].
+    fn headers_len() -> usize {
+        mode(SMALL).headers(&mut [0; 128]).unwrap()
+    }
+
+    #[test]
+    fn a_picture_smaller_than_the_ring() {
+        let _guard = encoder();
+        let mut venc = venc(mode(SMALL));
+        let mut ring = ring(4);
+        let mut frame = venc.begin_rows(&mut ring, FrameType::Idr, buffer(4096)).unwrap();
+        for row in 0..6 {
+            assert!(frame.running.is_none(), "{row}");
+            now(frame.push(async |_, _| {})).unwrap();
+        }
+        assert!(frame.running.is_some());
+        irq(FRAME_READY);
+        now(frame.finish()).unwrap();
+    }
+
+    #[test]
+    fn an_abandoned_frame_makes_the_next_an_idr_frame() {
+        let _guard = encoder();
+        let mut venc = venc(mode(SMALL));
+        let mut ring = ring(1);
+        let dst = buffer(4096);
+        encode(&mut venc, FrameType::Idr, dst, 100, FRAME_READY).unwrap();
+        for pushed in [0, 1, 2] {
+            Fake::regs().swreg14().write(|_| {});
+            venc.mode.need_idr = false;
+            let mut frame = venc.begin_rows(&mut ring, FrameType::P, dst).unwrap();
+            for _ in 0..pushed {
+                now(frame.push(async |_, _| {})).unwrap();
+            }
+            match pushed {
+                0 => drop(frame),
+                // With rows missing, it can't end.
+                _ => assert_eq!(now(frame.finish()), Err(Error::InvalidInput)),
+            }
+            assert!(venc.mode.need_idr);
+            assert!(!Fake::regs().swreg14().read().enable());
+            assert_eq!(Fake::regs().swreg497().read().0, 0);
+        }
+
+        // It fails with rows to come: so does the next push.
+        let mut frame = venc.begin_rows(&mut ring, FrameType::P, dst).unwrap();
+        for _ in 0..2 {
+            now(frame.push(async |_, _| {})).unwrap();
+        }
+        irq(BUFFER_FULL);
+        assert_eq!(now(frame.push(async |_, _| panic!())), Err(Error::OutputFull));
+        assert_eq!(now(frame.wait_ready()), Err(Error::OutputFull));
+        drop(frame);
+        assert!(venc.mode.need_idr);
+    }
+
+    #[test]
+    fn rows_from_a_producer_that_does_not_wait() {
+        let _guard = encoder();
+        let mut venc = venc(mode(SMALL));
+        let mut ring = ring(1);
+        let dst = buffer(4096);
+        for keeps_up in [true, false] {
+            let mut frame = venc.begin_rows(&mut ring, FrameType::Idr, dst).unwrap();
+            // It starts with half of the ring.
+            frame.push_written().unwrap();
+            assert!(Fake::regs().swreg14().read().enable());
+            for row in 1..6 {
+                // The producer writes `row + 1` next, over `row - 1`: that must be read by now.
+                read_rows(if keeps_up || row != 3 { row } else { row - 1 });
+                frame.push_written().unwrap();
+                assert_eq!(written_rows(), (true, row + 1));
+            }
+            assert_eq!(frame.push_written(), Err(Error::InvalidInput));
+            irq(FRAME_READY);
+            let r = now(frame.finish()).map(|_| ());
+            assert_eq!(r, if keeps_up { Ok(()) } else { Err(Error::InputOverrun) });
+            assert_eq!(venc.mode.need_idr, !keeps_up);
+        }
+    }
+
+    #[test]
+    fn slices_are_handed_out_as_they_finish() {
+        let _guard = encoder();
+        let mut venc = venc(mode(SMALL));
+        venc.set_slice_rows(2).unwrap();
+        let mut ring = ring(3);
+        let dst = buffer(4096 + 8);
+        let dst_at = addr(dst);
+        let regs = Fake::regs();
+        let mut frame = venc.begin_rows(&mut ring, FrameType::Idr, dst).unwrap();
+        // A word for each of 6 + 4 rows, in the last whole cache lines.
+        let table = 4096 - 64;
+        assert_eq!(regs.base_control().read(), dst_at + table as u32);
+        assert!(frame.dst[table..4096].iter().all(|&b| b == 0));
+        let limit = frame.aligned + regs.strm_buf_limit().read() as usize * 8;
+        assert!(limit <= table);
+        assert_eq!(regs.swreg18().read().slice_size(), 2);
+        for _ in 0..6 {
+            now(frame.push(async |_, _| {})).unwrap();
+        }
+        let w = regs.swreg14().read();
+        assert!(w.int_slice_ready() && w.nal_size_write());
+
+        // The encoder ends `n` slices, the sizes of which it wrote so far being `sizes`.
+        let slices = |frame: &mut RowFrame<'_, '_, Fake>, n: u8, sizes: &[u32]| {
+            for (i, size) in sizes.iter().enumerate() {
+                frame.dst[table + 4 * i..][..4].copy_from_slice(&size.to_le_bytes());
+            }
+            Fake::regs().swreg21().modify(|w| w.set_num_slices_ready(n));
+            irq(SLICE_READY);
+        };
+        let header = headers_len();
+        assert_eq!(frame.ready(), header);
+        assert!(poll(pin!(frame.wait_ready())).is_pending());
+        slices(&mut frame, 1, &[100]);
+        assert_eq!(now(frame.wait_ready()), Ok(header + 100));
+        assert!(poll(pin!(frame.wait_ready())).is_pending());
+        // A size that is counted, but not in the RAM yet, comes with the next.
+        slices(&mut frame, 2, &[100, 0]);
+        assert_eq!(frame.output().len(), header + 100);
+        slices(&mut frame, 3, &[100, 50, 25]);
+        assert_eq!(now(frame.wait_ready()), Ok(header + 175));
+        assert!(!frame.is_done());
+        regs.strm_buf_limit().write_value((header as u32 % 8 + 175) * 8);
+        irq(FRAME_READY);
+        assert_eq!(now(frame.finish()), Ok(header + 175));
+
+        // The end of a slice isn't that of the frame in `encode` either.
+        let mut f = pin!(venc.encode(nv12(), FrameType::P, dst));
+        assert!(poll(f.as_mut()).is_pending());
+        irq(SLICE_READY);
+        assert!(poll(f.as_mut()).is_pending());
+        irq(SLICE_READY | FRAME_READY);
+        now(f).unwrap();
+    }
+}
