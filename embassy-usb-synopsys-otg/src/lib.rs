@@ -366,6 +366,7 @@ fn on_out_dma_interrupt<M: SharedRawMutex>(r: Otg, state: &State<'_, M>, ep_num:
     if ints.xfrc() && !setup {
         let len = ep.out_dma_len.load(Ordering::Relaxed) - r.doeptsiz(ep_num).read().xfrsiz();
         if ep.out_size.load(Ordering::Acquire) == EP_OUT_BUFFER_EMPTY {
+            ep.out_read.store(0, Ordering::Relaxed);
             ep.out_size.store(len as u16, Ordering::Release);
         } else {
             error!("ep_out buffer overflow index={}", ep_num);
@@ -431,9 +432,13 @@ fn arm_out_regs(r: Otg, ep: &EpState, index: usize, dma: bool, len: u32, packets
         // SAFETY: written before the driver started, read-only since.
         let (base, cap) = unsafe { (*ep.out_buffer.get() as usize, *ep.out_buffer_cap.get()) };
         let setup_area = index == 0 && !cnak;
-        let addr = if setup_area { base + cap } else { base };
-        r.doepdma(index).write_value(addr as u32);
-        ep.out_dma_len.store(len, Ordering::Relaxed);
+        if setup_area {
+            // Only for SETUPs. The size of the transfer that just completed stays for its reader.
+            r.doepdma(index).write_value((base + cap) as u32);
+        } else {
+            r.doepdma(index).write_value(base as u32);
+            ep.out_dma_len.store(len, Ordering::Relaxed);
+        }
     }
     r.doeptsiz(index).modify(|w| {
         w.set_xfrsiz(len);
@@ -526,6 +531,10 @@ struct EpState {
     out_buffer_cap: UnsafeCell<usize>,
     /// DMA mode: the size of the OUT transfer armed last.
     out_dma_len: AtomicU32,
+    /// DMA mode: the bytes of `out_buffer[..out_size]` that reads have taken.
+    out_read: AtomicU16,
+    /// DMA mode: the size of the transfers to arm, from the buffer of the last read.
+    out_arm_len: AtomicU32,
     /// DMA mode: the buffer the core sends IN transfers from, and its size.
     in_buffer: UnsafeCell<*mut u8>,
     in_buffer_cap: UnsafeCell<usize>,
@@ -829,6 +838,8 @@ where
                     out_size: AtomicU16::new(EP_OUT_BUFFER_EMPTY),
                     out_buffer_cap: UnsafeCell::new(0),
                     out_dma_len: AtomicU32::new(0),
+                    out_read: AtomicU16::new(0),
+                    out_arm_len: AtomicU32::new(0),
                     in_buffer: UnsafeCell::new(0 as _),
                     in_buffer_cap: UnsafeCell::new(0),
                     in_alloc: UnsafeCell::new(None),
@@ -2652,6 +2663,100 @@ where
     }
 }
 
+impl<'d, M> Endpoint<'d, Out, M>
+where
+    M: SharedRawMutex,
+{
+    /// [`read_transfer`](EndpointOut::read_transfer) in DMA mode, for endpoints other than EP0.
+    ///
+    /// The endpoint is armed for as much as the buffer of the last read takes, up to what its own
+    /// buffer holds, so the core receives a whole transfer of that size without the software. The
+    /// part of a transfer that doesn't fit in `buf` stays for the next read, as it does when the
+    /// CPU reads the packets. A transfer bigger than `buf` must not be armed while nothing came:
+    /// if the host's transfer ends at a packet boundary without a ZLP, the core would wait for more.
+    async fn read_transfer_dma(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError> {
+        // Before any register: the core's clock may be off while the bus is disabled.
+        if !self.state.out_enabled.load(Ordering::Acquire) {
+            return Err(EndpointError::Disabled);
+        }
+        let max_packet_size = usize::from(self.max_packet_size());
+        let index = self.info.addr.index();
+        // SAFETY: written before the driver started, read-only since.
+        let (data, cap) = unsafe { (*self.state.out_buffer.get(), *self.state.out_buffer_cap.get()) };
+        // `out_size` is a u16, with `EP_OUT_BUFFER_EMPTY` reserved.
+        let cap = min(min(cap, self.max_transfer_len()), usize::from(EP_OUT_BUFFER_EMPTY - 1));
+        let arm_len = (min(cap, buf.len()) / max_packet_size).max(1) * max_packet_size;
+        self.state.out_arm_len.store(arm_len as u32, Ordering::Relaxed);
+
+        if self.state.out_size.load(Ordering::Acquire) == EP_OUT_BUFFER_EMPTY
+            && self.state.out_dma_len.load(Ordering::Relaxed) as usize > arm_len
+            && self.regs.doepctl(index).read().epena()
+        {
+            abort_out_endpoint(self.regs, index);
+            if self.state.out_size.load(Ordering::Acquire) == EP_OUT_BUFFER_EMPTY {
+                let armed = self.state.out_dma_len.load(Ordering::Relaxed);
+                let received = armed - self.regs.doeptsiz(index).read().xfrsiz();
+                if received == 0 {
+                    self.arm_out((arm_len / max_packet_size) as u16);
+                } else {
+                    // Whole packets of a transfer that goes on.
+                    self.state.out_dma_len.store(received, Ordering::Relaxed);
+                    self.state.out_read.store(0, Ordering::Relaxed);
+                    self.state.out_size.store(received as u16, Ordering::Release);
+                }
+            }
+        }
+
+        let mut n = 0;
+        loop {
+            let len = poll_fn(|cx| {
+                self.state.out_waker.register(cx.waker());
+                if !self.state.out_enabled.load(Ordering::Acquire) {
+                    return Poll::Ready(Err(EndpointError::Disabled));
+                }
+                match self.state.out_size.load(Ordering::Acquire) {
+                    EP_OUT_BUFFER_EMPTY => Poll::Pending,
+                    len => Poll::Ready(Ok(usize::from(len))),
+                }
+            })
+            .await?;
+
+            let pos = usize::from(self.state.out_read.load(Ordering::Relaxed));
+            if pos == 0 {
+                // The core wrote it, past the data cache. Only the core writes to this buffer, so
+                // its lines have nothing to write back.
+                dcache::invalidate(data, len);
+            }
+            if self.info.ep_type == EndpointType::Isochronous && len > buf.len() {
+                return Err(EndpointError::BufferOverflow);
+            }
+            let take = min(len - pos, buf.len() - n);
+            // SAFETY: the core is done with `data[..len]` until the endpoint is armed again.
+            buf[n..][..take].copy_from_slice(unsafe { core::slice::from_raw_parts(data.add(pos), take) });
+            n += take;
+            if pos + take < len {
+                // `buf` is full. The rest is for the next read.
+                self.state.out_read.store((pos + take) as u16, Ordering::Relaxed);
+                return Ok(n);
+            }
+
+            // A short packet, or a ZLP, ends the transfer before what was armed.
+            let ended = len < self.state.out_dma_len.load(Ordering::Relaxed) as usize;
+            self.state.out_size.store(EP_OUT_BUFFER_EMPTY, Ordering::Release);
+            let mut arm_len = self.state.out_arm_len.load(Ordering::Relaxed) as usize;
+            if !ended && n < buf.len() {
+                // The transfer goes on: no more than the rest of `buf`, in case it ends there at a
+                // packet boundary, without a ZLP.
+                arm_len = min(arm_len, (buf.len() - n).next_multiple_of(max_packet_size));
+            }
+            self.arm_out((arm_len / max_packet_size) as u16);
+            if ended || n == buf.len() {
+                return Ok(n);
+            }
+        }
+    }
+}
+
 /// Stops an unfinished [`OutXfer`] when dropped, so that the interrupt handler no longer writes
 /// to its buffer.
 struct OutXferGuard<'a, 'd, M: SharedRawMutex>(&'a Endpoint<'d, Out, M>);
@@ -2686,6 +2791,10 @@ where
     async fn read_transfer(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError> {
         let max_packet_size = usize::from(self.max_packet_size());
 
+        if self.dma() && self.info.addr.index() != 0 {
+            return self.read_transfer_dma(buf).await;
+        }
+
         // The endpoint is already armed for one packet, by `read_transfer` or when it was enabled.
         let mut n = self.read_packet_inner(buf).await?;
 
@@ -2701,10 +2810,7 @@ where
         while !ended && buf.len() - n >= max_packet_size {
             let len = min(buf.len() - n, self.max_transfer_len()) / max_packet_size * max_packet_size;
             let received = if self.dma() {
-                // Into the endpoint's buffer, which the core can reach, as much as it holds.
-                // SAFETY: written before the driver started, read-only since.
-                let cap = unsafe { *self.state.out_buffer_cap.get() };
-                let len = min(len, cap / max_packet_size * max_packet_size);
+                // EP0, a packet at a time into its buffer.
                 self.arm_out((len / max_packet_size) as u16);
                 let received = self.read_packet_inner(&mut buf[n..]).await?;
                 ended = received < len;
@@ -2743,10 +2849,12 @@ where
             }
 
             let diepctl = self.regs.diepctl(index).read();
-            let dtxfsts = self.regs.dtxfsts(index).read();
+            // Each register read takes tens of cycles on some chips, so DTXFSTS only for the trace.
             trace!(
                 "write ep={:?}: diepctl {:08x} ftxfsts {:08x}",
-                self.info.addr, diepctl.0, dtxfsts.0
+                self.info.addr,
+                diepctl.0,
+                self.regs.dtxfsts(index).read().0
             );
             if !diepctl.epena() {
                 trace!("write ep={:?} wait for prev: ready", self.info.addr);
