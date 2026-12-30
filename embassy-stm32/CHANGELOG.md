@@ -25,6 +25,7 @@ JPEG:
 - feat: stm32/jpeg: DMA encode and decode of images of any size: the output is one linked-list transfer, the encode input goes in MCU-aligned transfers of up to 64 KB, and the decode input is fed from the interrupt handler.
 - feat: stm32/jpeg: `ImageInfo::luma_offset` and `chroma_offset` locate a pixel's samples in MCU-ordered data, to draw on a decoded image.
 - feat: stm32/jpeg: `encode_parts` and `decode_parts` take the MCU-ordered image split over up to `MAX_PARTS` buffers, for an image that no single RAM block holds.
+- feat: stm32/jpeg: `mcu_to_nv12` converts decoded 4:2:0 MCU rows to NV12 (`Nv12Mut`), the input of the video encoder.
 - fix: stm32/jpeg: `encode()` no longer loses the last words of the picture: it read how much the DMA had transferred while that was still running.
 - fix: stm32/jpeg: the interrupt handler feeds the decode input a FIFO at a time, instead of for as long as the codec keeps up, which could hold off other interrupts for most of a decode.
 - fix: stm32/jpeg: decode streams whose header is not 4-byte aligned in memory, streams without DHT (the default tables are inserted, as for MJPEG), and images whose size is not a multiple of the MCU size.

@@ -7,7 +7,7 @@
 //! raster order, and each MCU holds its 8×8 blocks back to back — the luma
 //! blocks in raster order, then one Cb block, then one Cr block. [`ImageInfo`]
 //! describes the geometry, and [`mcu_to_planar`] / [`planar_to_mcu`] convert to
-//! and from planar Y/Cb/Cr with the CPU.
+//! and from planar Y/Cb/Cr with the CPU, [`mcu_to_nv12`] to NV12.
 //!
 //! Encode emits the JFIF/baseline JPEG header in software (using the standard
 //! Annex K quantization and Huffman tables), then runs the codec for the
@@ -1731,6 +1731,156 @@ pub fn planar_to_mcu(info: &ImageInfo, src: PlanarYCbCr<'_>, mcu: &mut [u8]) -> 
         }
     });
     Ok(())
+}
+
+/// NV12 output of [`mcu_to_nv12`]: a luma plane, then a plane of interleaved
+/// Cb/Cr pairs (Cb first) at half the resolution in both directions.
+pub struct Nv12Mut<'a> {
+    /// Luma plane: rows of `width` bytes, `y_stride` bytes apart; all of the
+    /// image's, or those of the MCU rows converted.
+    pub y: &'a mut [u8],
+    /// Bytes from one luma row to the next, at least the width.
+    pub y_stride: usize,
+    /// Chroma plane: rows of `ceil(width / 2)` Cb/Cr pairs, `uv_stride` bytes
+    /// apart, half as many as of luma, rounded up.
+    pub uv: &'a mut [u8],
+    /// Bytes from one chroma row to the next, at least the width rounded up to even.
+    pub uv_stride: usize,
+}
+
+/// Convert MCU-ordered 4:2:0 pixels, as [`Jpeg::decode`] outputs, to NV12, as
+/// the video encoder takes.
+///
+/// `mcu` holds whole MCU rows, starting at MCU row `first_row` of the image:
+/// the whole image with `first_row` 0, or a part of it, to convert while the
+/// codec decodes the rest, see [`Jpeg::decode_rows`]. `dst` takes the pixel
+/// rows of these MCU rows, from its start, cropped to the image size.
+///
+/// On the STM32N6 the Cb/Cr interleave runs on Helium (MVE).
+pub fn mcu_to_nv12(info: &ImageInfo, first_row: usize, mcu: &[u8], dst: Nv12Mut<'_>) -> Result<(), Error> {
+    if info.color_space != ColorSpace::YCbCr || info.subsampling != ChromaSubsampling::S420 {
+        return Err(Error::Unsupported);
+    }
+    let (w, h) = (info.width as usize, info.height as usize);
+    let (cw, ch) = info.chroma_size();
+    let row_len = info.mcu_row_len();
+    if w == 0 || h == 0 || first_row >= info.mcus_y() {
+        return Err(Error::InvalidConfig);
+    }
+    let rows = mcu.len() / row_len;
+    // The luma and chroma rows of `dst`.
+    let lines = (h.min((first_row + rows) * 16)).saturating_sub(first_row * 16);
+    let clines = (ch.min((first_row + rows) * 8)).saturating_sub(first_row * 8);
+    if rows == 0
+        || mcu.len() % row_len != 0
+        || first_row + rows > info.mcus_y()
+        || dst.y_stride < w
+        || dst.uv_stride < 2 * cw
+        || dst.y.len() < (lines - 1) * dst.y_stride + w
+        || dst.uv.len() < (clines - 1) * dst.uv_stride + 2 * cw
+    {
+        return Err(Error::InvalidConfig);
+    }
+    let full = w / 16;
+    for (i, row) in mcu.chunks_exact(row_len).enumerate() {
+        let my = first_row + i;
+        let (mcus, edge) = row.as_chunks::<384>().0.split_at(full);
+        let lines = (h - my * 16).min(16);
+        let clines = (ch - my * 8).min(8);
+        let y = &mut dst.y[i * 16 * dst.y_stride..];
+        let uv = &mut dst.uv[i * 8 * dst.uv_stride..];
+        // Two MCUs at a time, row by row: each output row gets a whole 32-byte cache line.
+        // The source is prefetched a few MCUs ahead, as the CPU's own prefetcher doesn't
+        // follow this pattern; together that is almost twice as fast as MCU by MCU.
+        for (g, pair) in mcus.chunks(2).enumerate() {
+            let x0 = g * 32;
+            let ahead = pair.as_ptr().cast::<u8>().wrapping_add(NV12_PREFETCH);
+            for at in (0..pair.len() * 384).step_by(32) {
+                prefetch(ahead.wrapping_add(at));
+            }
+            for r in 0..lines {
+                let at = (r / 8) * 128 + (r % 8) * 8;
+                let out = &mut y[r * dst.y_stride + x0..][..pair.len() * 16];
+                for (o, m) in out.as_chunks_mut::<16>().0.iter_mut().zip(pair) {
+                    o[..8].copy_from_slice(&m[at..at + 8]);
+                    o[8..].copy_from_slice(&m[at + 64..at + 72]);
+                }
+            }
+            for r in 0..clines {
+                let out = &mut uv[r * dst.uv_stride + x0..][..pair.len() * 16];
+                for (o, m) in out.as_chunks_mut::<16>().0.iter_mut().zip(pair) {
+                    let (cb, cr) = (&m[256 + r * 8..][..8], &m[320 + r * 8..][..8]);
+                    interleave8(cb.try_into().unwrap(), cr.try_into().unwrap(), o);
+                }
+            }
+        }
+        // The MCU cut by the right edge of the image.
+        if let Some(m) = edge.first() {
+            let x0 = full * 16;
+            for r in 0..lines {
+                let at = (r / 8) * 128 + (r % 8) * 8;
+                for (x, o) in y[r * dst.y_stride + x0..][..w - x0].iter_mut().enumerate() {
+                    *o = m[at + (x / 8) * 64 + x % 8];
+                }
+            }
+            for r in 0..clines {
+                for (x, o) in uv[r * dst.uv_stride + x0..][..2 * cw - x0].iter_mut().enumerate() {
+                    *o = m[256 + (x % 2) * 64 + r * 8 + x / 2];
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// How far ahead [`mcu_to_nv12`] prefetches: three MCUs. Measured on the STM32N6 at
+/// 1280x720; anything from two to six MCUs is within 1%.
+const NV12_PREFETCH: usize = 3 * 384;
+
+/// Hint the CPU to load the cache line at `p`. Never faults, even outside memory.
+#[inline(always)]
+fn prefetch(p: *const u8) {
+    #[cfg(target_arch = "arm")]
+    unsafe {
+        core::arch::asm!("pld [{0}]", in(reg) p, options(nostack, preserves_flags, readonly))
+    };
+    // The unit tests.
+    #[cfg(not(target_arch = "arm"))]
+    let _ = p;
+}
+
+/// Interleave 8 Cb and 8 Cr bytes into 8 Cb/Cr pairs.
+#[cfg(all(stm32n6, target_abi = "eabihf"))]
+#[inline(always)]
+fn interleave8(cb: &[u8; 8], cr: &[u8; 8], out: &mut [u8; 16]) {
+    // Helium (MVE), which the Cortex-M55 has; encoded by hand, so that it assembles
+    // without `-C target-cpu=cortex-m55`. MVE is enabled with the FPU (CPACR).
+    unsafe {
+        core::arch::asm!(
+            ".inst.w 0xfd900e80", // vldrb.u16 q0, [r0]     Cb, zero-extended to 16 bits
+            ".inst.w 0xfd912e80", // vldrb.u16 q1, [r1]     Cr
+            ".inst.w 0xff980552", // vsli.16   q0, q1, #8   Cr into the high bytes
+            ".inst.w 0xed821e00", // vstrb.8   q0, [r2]
+            in("r0") cb.as_ptr(),
+            in("r1") cr.as_ptr(),
+            in("r2") out.as_mut_ptr(),
+            out("d0") _,
+            out("d1") _,
+            out("d2") _,
+            out("d3") _,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
+/// Interleave 8 Cb and 8 Cr bytes into 8 Cb/Cr pairs.
+#[cfg(not(all(stm32n6, target_abi = "eabihf")))]
+#[inline(always)]
+fn interleave8(cb: &[u8; 8], cr: &[u8; 8], out: &mut [u8; 16]) {
+    for i in 0..8 {
+        out[2 * i] = cb[i];
+        out[2 * i + 1] = cr[i];
+    }
 }
 
 // ===== Trait + macro plumbing =====
