@@ -12,7 +12,9 @@
 //! writes the SPS and PPS itself, in front of every IDR frame, so a decoder can start at any of
 //! them.
 //!
-//! [`Venc::new_h264_intra`] makes an encoder of IDR frames only, which needs no reference frames.
+//! [`Venc::new_h264_intra`] makes an encoder of IDR frames only, which needs no reference frames,
+//! and [`Venc::encode_rows`] takes the input a few macroblock rows at a time through a ring,
+//! [`Nv12Ring`]: together they encode 1080p in about 0.5 MB of RAM besides the output.
 //!
 //! In JPEG mode, [`JpegMode`], it encodes baseline JPEG pictures, 4:2:0, with the standard Huffman
 //! tables. It writes the JFIF header, and the encoder the scan and the EOI marker after it.
@@ -120,6 +122,34 @@ pub enum Picture<'a> {
         /// Cr.
         v: &'a [u8],
     },
+}
+
+/// An NV12 input ring for [`Venc::encode_rows`]: `2 * depth` macroblock rows, 16 luma
+/// and 8 chroma rows each, `stride` bytes apart, the width rounded up to 16. The encoder reads
+/// one half while the other is filled.
+pub struct Nv12Ring<'a> {
+    y: &'a mut [u8],
+    uv: &'a mut [u8],
+    depth: u16,
+}
+
+impl<'a> Nv12Ring<'a> {
+    /// Bytes of the luma ring.
+    pub const fn y_len(width: u16, depth: u16) -> usize {
+        (width as usize).next_multiple_of(16) * 32 * depth as usize
+    }
+
+    /// Bytes of the chroma ring.
+    pub const fn uv_len(width: u16, depth: u16) -> usize {
+        (width as usize).next_multiple_of(16) * 16 * depth as usize
+    }
+
+    /// A ring of `2 * depth` macroblock rows in `y` and `uv`, each at a multiple of 8 bytes and
+    /// at least [`y_len`](Self::y_len) and [`uv_len`](Self::uv_len) long for the width of the
+    /// encoder that will use it.
+    pub fn new(y: &'a mut [u8], uv: &'a mut [u8], depth: u16) -> Self {
+        Self { y, uv, depth }
+    }
 }
 
 /// Kind of frame to encode.
@@ -427,6 +457,8 @@ impl<'b> H264Mode<'b> {
         // The encoder writes the info of every macroblock there, MV_WRITE or not, and reads
         // that of the last frame back: the stream depends on it.
         regs.base_mv_write().write_value(self.mb_info);
+        // The whole input in memory, unless `encode_rows` says otherwise.
+        regs.swreg497().write(|_| {});
         Ok((kind, header))
     }
 
@@ -703,6 +735,212 @@ impl<'d, 'b, T: Instance> Venc<'d, T, H264Mode<'b>> {
         input.write(T::regs());
         let result = run::<T>(self.mode.swreg14(kind)).await;
         self.mode.end::<T>(kind, result, dst, aligned)
+    }
+
+    /// Encode a frame like [`encode`](Self::encode), with the input through `ring`: `fill` is
+    /// called for each macroblock row in turn, with its number and its 16 luma and 8 chroma rows
+    /// in the ring, and must write the rows of the image there, which the bottom one may have
+    /// fewer of. The encoder starts once the ring is full, and reads each row as soon as it is
+    /// filled; `fill` waits for it to be done with a row before overwriting it. See
+    /// [`begin_rows`](Self::begin_rows) to push the rows instead.
+    pub async fn encode_rows(
+        &mut self,
+        ring: &mut Nv12Ring<'_>,
+        kind: FrameType,
+        dst: &mut [u8],
+        mut fill: impl AsyncFnMut(u16, &mut [u8], &mut [u8]),
+    ) -> Result<usize, Error> {
+        let rows = self.mode.mb_h as u16;
+        let mut frame = self.begin_rows(ring, kind, dst)?;
+        for row in 0..rows {
+            frame.push(async |y, uv| fill(row, y, uv).await).await?;
+        }
+        frame.finish().await
+    }
+
+    /// Start a frame like [`encode_rows`](Self::encode_rows), whose rows are pushed with
+    /// [`RowFrame::push`]: the frame ends with [`RowFrame::finish`], and is abandoned if dropped
+    /// before.
+    pub fn begin_rows<'e>(
+        &'e mut self,
+        ring: &'e mut Nv12Ring<'_>,
+        kind: FrameType,
+        dst: &'e mut [u8],
+    ) -> Result<RowFrame<'e, 'b, T>, Error> {
+        let stride = (self.mode.cfg.width as usize).next_multiple_of(16);
+        let depth = ring.depth as usize;
+        if depth == 0
+            || 2 * depth > 511
+            || ring.y.len() < 2 * depth * stride * 16
+            || ring.uv.len() < 2 * depth * stride * 8
+            || ring.y.as_ptr() as usize % 8 != 0
+            || ring.uv.as_ptr() as usize % 8 != 0
+        {
+            return Err(Error::InvalidInput);
+        }
+        let (kind, header) = self.mode.begin::<T>(kind, dst)?;
+        let aligned = header & !7;
+        let regs = T::regs();
+        let mut swreg15 = pac::venc::regs::Swreg15(0);
+        swreg15.set_input_format(1);
+        swreg15.set_row_length(stride as u16);
+        let (wr, hr) = (self.mode.cfg.width as u32 % 16, self.mode.cfg.height as u32 % 16);
+        swreg15.set_x_fill(if wr != 0 { ((16 - wr) / 4) as u8 } else { 0 });
+        swreg15.set_y_fill(if hr != 0 { (16 - hr) as u8 } else { 0 });
+        Input {
+            bases: [ring.y.as_ptr() as u32, ring.uv.as_ptr() as u32, 0],
+            swreg15,
+        }
+        .write(regs);
+        Ok(RowFrame {
+            rows: self.mode.mb_h as usize,
+            enc: &mut self.mode,
+            y: ring.y.as_mut_ptr(),
+            uv: ring.uv.as_mut_ptr(),
+            stride,
+            depth,
+            kind,
+            dst,
+            aligned,
+            written: 0,
+            running: None,
+            result: None,
+            finished: false,
+        })
+    }
+}
+
+/// A frame of [`Venc::begin_rows`], its input pushed a macroblock row at a time.
+pub struct RowFrame<'e, 'b, T: Instance> {
+    enc: &'e mut H264Mode<'b>,
+    y: *mut u8,
+    uv: *mut u8,
+    stride: usize,
+    depth: usize,
+    rows: usize,
+    kind: FrameType,
+    dst: &'e mut [u8],
+    aligned: usize,
+    /// Rows written into the ring.
+    written: usize,
+    /// Stops the encoder if the frame is dropped, once started.
+    running: Option<StopOnDrop<T>>,
+    /// How the frame ended, once it has.
+    result: Option<Result<(), Error>>,
+    /// [`finish`](Self::finish) took the result: nothing for `drop` to undo.
+    finished: bool,
+}
+
+// SAFETY: `y` and `uv` point into the ring, borrowed for `'e` by `begin_rows` as `&mut`.
+unsafe impl<'e, 'b, T: Instance> Send for RowFrame<'e, 'b, T> {}
+
+impl<'e, 'b, T: Instance> RowFrame<'e, 'b, T> {
+    /// Start the encoder in low-latency mode, on the rows written so far.
+    fn start(&mut self) {
+        // The encoder reads the rows below the write pointer, from a ring of twice the sync rows,
+        // and interrupts after each sync rows.
+        T::regs().swreg497().write(|w| {
+            w.set_mb_wr_ptr(self.written as u16);
+            w.set_low_latency_hw_sync_mb_rows(self.depth as u16);
+            w.set_low_latency_en(true);
+            w.set_input_buffer_loop_back_en(true);
+            w.set_low_latency_irq_en(true);
+        });
+        let mut swreg14 = self.enc.swreg14(self.kind);
+        // It would time out while waiting for rows.
+        swreg14.set_int_timeout(false);
+        self.running = Some(start::<T>(swreg14));
+    }
+
+    /// Write the next macroblock row: `fill` gets its 16 luma and 8 chroma rows in the ring,
+    /// `stride` bytes apart, once the encoder is done with what they held. The encoder starts
+    /// after the rows that fill the ring, and reads each row after that as soon as it is pushed.
+    pub async fn push(&mut self, fill: impl AsyncFnOnce(&mut [u8], &mut [u8])) -> Result<(), Error> {
+        if self.written >= self.rows {
+            return Err(Error::InvalidInput);
+        }
+        let ring_rows = 2 * self.depth;
+        if self.running.is_some() {
+            // Until the encoder has read the row this one replaces.
+            loop {
+                if let Some(r) = self.result {
+                    // It ended before reading all of its input: an error.
+                    return r.and(Err(Error::Timeout));
+                }
+                let read = T::regs().swreg497().read().mb_rd_ptr() as usize;
+                if self.written < read + ring_rows {
+                    break;
+                }
+                self.status(wait::<T>().await);
+            }
+        }
+        let slot = self.written % ring_rows;
+        let (y_len, uv_len) = (self.stride * 16, self.stride * 8);
+        // The slot is the encoder's no more, nor anybody else's.
+        let y = unsafe { core::slice::from_raw_parts_mut(self.y.add(slot * y_len), y_len) };
+        let uv = unsafe { core::slice::from_raw_parts_mut(self.uv.add(slot * uv_len), uv_len) };
+        fill(&mut *y, &mut *uv).await;
+        dcache::clean(y);
+        dcache::clean(uv);
+        self.written += 1;
+        let regs = T::regs();
+        if self.running.is_some() {
+            regs.swreg497().modify(|w| w.set_mb_wr_ptr(self.written as u16));
+        } else if self.written >= ring_rows.min(self.rows) {
+            self.start();
+        }
+        Ok(())
+    }
+
+    /// Wait for the end of the frame, after all of its rows are pushed. Returns its length in
+    /// the output. Fails with [`Error::InvalidInput`] if rows are missing: the frame is
+    /// abandoned, as when dropped.
+    pub async fn finish(mut self) -> Result<usize, Error> {
+        if self.written < self.rows {
+            // `drop` ends the encoder's frame.
+            return Err(Error::InvalidInput);
+        }
+        let result = loop {
+            if let Some(r) = self.result {
+                break r;
+            }
+            self.status(wait::<T>().await);
+        };
+        if let Some(stop) = self.running.take() {
+            core::mem::forget(stop);
+        }
+        T::regs().swreg497().write(|_| {});
+        let (kind, aligned) = (self.kind, self.aligned);
+        self.finished = true;
+        self.enc.end::<T>(kind, result, self.dst, aligned)
+    }
+
+    /// Note the interrupt status bits: the end of the frame, or more rows read.
+    fn status(&mut self, status: pac::venc::regs::Swreg1) {
+        if status.irq_frame_ready() || status.0 & ERROR_IRQS != 0 {
+            self.result = Some(finish::<T>(status));
+        }
+    }
+}
+
+impl<'e, 'b, T: Instance> Drop for RowFrame<'e, 'b, T> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        if let Some(stop) = self.running.take() {
+            if self.result.is_some() {
+                // It ended: nothing to stop.
+                core::mem::forget(stop);
+            } else {
+                // The encoder may be waiting for rows: give it all, from whatever the ring holds.
+                T::regs().swreg497().modify(|w| w.set_mb_wr_ptr(self.rows as u16));
+                drop(stop);
+            }
+        }
+        // Abandoned: the next frame an IDR frame.
+        T::regs().swreg497().write(|_| {});
+        self.enc.need_idr = true;
     }
 }
 
