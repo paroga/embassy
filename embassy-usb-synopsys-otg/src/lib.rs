@@ -216,6 +216,33 @@ where
         }
     }
 
+    // Start of the frame after the one a high-bandwidth isochronous IN transfer was armed for, see below.
+    if ints.sof() {
+        r.gintsts().write(|w| w.set_sof(true));
+        state.mutex.lock(|| r.gintmsk().modify(|w| w.set_sofm(false)));
+        let dsts = r.dsts().read();
+        let frame_mask = frame_mask(dsts.enumspd() == vals::Dspd::HIGH_SPEED);
+        for ep_num in 0..ep_count {
+            let ep = &state.ep_states[ep_num];
+            let diepctl = r.diepctl(ep_num).read();
+            if diepctl.eptyp() != vals::Eptyp::ISOCHRONOUS || ep.in_transactions.load(Ordering::Relaxed) <= 1 {
+                continue;
+            }
+            let discarded = state.mutex.lock(|| {
+                let ahead = ep.iso_in_deadline.load(Ordering::Acquire).wrapping_sub(dsts.fnsof()) & frame_mask;
+                // The host collected some of the packets in the frame that ended. The others must not go out in
+                // a later one, where the host takes them for the start of a transfer.
+                r.diepctl(ep_num).read().epena()
+                    && ahead > frame_mask / 2 + 1
+                    && iso_in_sent(r, ep, ep_num) > 0
+                    && discard_iso_in(r, ep, ep_num)
+            });
+            if discarded {
+                ep.in_waker.wake();
+            }
+        }
+    }
+
     // Incomplete isochronous IN transfer: raised at the end of a periodic frame in which an isochronous IN
     // endpoint still held the packet meant for that frame, i.e. the host did not poll for it.
     if ints.iisoixfr() {
@@ -247,10 +274,16 @@ where
                     // A packet is armed up to half the frame counter ahead.
                     let ahead = deadline.wrapping_sub(frame_number) & frame_mask;
                     // The host can still be collecting the packets of a high-bandwidth endpoint
-                    // in the rest of their microframe: setting NAK would cut the transfer short,
-                    // and the host would get a part of it, then all of it again. If the host does
-                    // not collect it, it is dealt with in the next frame of the same parity.
+                    // in the rest of their microframe: setting NAK would cut the transfer short.
+                    // If it collects only some, the start of the next microframe discards the
+                    // others. If it collects none, they stay for the next frame of the same parity.
                     let high_bandwidth = state.ep_states[*ep_num].in_transactions.load(Ordering::Relaxed) > 1;
+                    if ahead == 0 && high_bandwidth {
+                        state.mutex.lock(|| {
+                            r.gintsts().write(|w| w.set_sof(true));
+                            r.gintmsk().modify(|w| w.set_sofm(true));
+                        });
+                    }
                     (ahead == 0 && !high_bandwidth) || ahead > frame_mask / 2 + 1
                 }
         }) {
@@ -262,7 +295,7 @@ where
             // disabled before this sets the flag.
             let discarded = state.mutex.lock(|| {
                 let rearms = ep.iso_in_rearms.load(Ordering::Relaxed);
-                if rearms > 0 {
+                if rearms > 0 && iso_in_sent(r, ep, ep_num) == 0 {
                     ep.iso_in_rearms.store(rearms - 1, Ordering::Relaxed);
                     let frame = frame_number.wrapping_add(1) & frame_mask;
                     ep.iso_in_deadline.store(frame, Ordering::Release);
@@ -288,30 +321,7 @@ where
                     return false;
                 }
 
-                // The host can still poll in the rest of the frame, and the core can be sending the
-                // packet right now. Set NAK and wait until it is effective: then the core is done with
-                // the endpoint, and EPENA tells whether it sent the packet.
-                ctl.modify(|w| w.set_snak(true));
-                if !wait_for(|| r.diepint(ep_num).read().inepne()) {
-                    warn!("timeout during the wait for inepne on in ep={}", ep_num);
-                }
-                if !ctl.read().epena() {
-                    // Collected after all. The transfer complete interrupt reports it.
-                    return false;
-                }
-
-                // Disable the endpoint, then discard the packet.
-                ctl.modify(|w| {
-                    w.set_snak(true);
-                    w.set_epdis(true);
-                });
-                if !wait_for(|| r.diepint(ep_num).read().epdisd()) {
-                    warn!("timeout during the wait for epdisd on in ep={}", ep_num);
-                }
-                r.diepint(ep_num).write(|w| w.set_epdisd(true));
-                flush_tx_fifo(r, ctl.read().txfnum());
-                ep.iso_in_missed.store(true, Ordering::Release);
-                true
+                discard_iso_in(r, ep, ep_num)
             });
 
             if discarded {
@@ -350,6 +360,49 @@ where
             });
         }
     }
+}
+
+/// How many packets of the armed isochronous IN transfer the core has sent.
+fn iso_in_sent(r: Otg, ep: &EpState, index: usize) -> u16 {
+    let mps = ep.max_packet_size(Direction::In).max(1);
+    let packets = ep.iso_in_len.load(Ordering::Relaxed).div_ceil(mps).max(1);
+    // The core counts a packet when it takes it out of the FIFO to send it.
+    packets.saturating_sub(r.dieptsiz(index).read().pktcnt())
+}
+
+/// Takes the armed isochronous IN transfer back, and notes how many packets the host collected.
+/// Returns false if it collected all of them after all.
+///
+/// Call with [`State::mutex`] held.
+fn discard_iso_in(r: Otg, ep: &EpState, index: usize) -> bool {
+    let ctl = r.diepctl(index);
+    // The host can still poll in the rest of the frame, and the core can be sending the
+    // packet right now. Set NAK and wait until it is effective: then the core is done with
+    // the endpoint, and EPENA tells whether it sent the packet.
+    ctl.modify(|w| w.set_snak(true));
+    if !wait_for(|| r.diepint(index).read().inepne()) {
+        warn!("timeout during the wait for inepne on in ep={}", index);
+    }
+    if !ctl.read().epena() {
+        // Collected after all. The transfer complete interrupt reports it.
+        return false;
+    }
+
+    let sent = iso_in_sent(r, ep, index);
+
+    // Disable the endpoint, then discard the packets.
+    ctl.modify(|w| {
+        w.set_snak(true);
+        w.set_epdis(true);
+    });
+    if !wait_for(|| r.diepint(index).read().epdisd()) {
+        warn!("timeout during the wait for epdisd on in ep={}", index);
+    }
+    r.diepint(index).write(|w| w.set_epdisd(true));
+    flush_tx_fifo(r, ctl.read().txfnum());
+    ep.iso_in_sent.store(sent, Ordering::Relaxed);
+    ep.iso_in_missed.store(true, Ordering::Release);
+    true
 }
 
 /// GHWCFG2.OTG_ARCH: the core has an internal DMA.
@@ -598,12 +651,14 @@ struct EpState {
     /// Set by [`on_interrupt`] when it discards an isochronous IN packet that the host did not
     /// collect in its frame.
     iso_in_missed: AtomicBool,
+    /// How many packets of that transfer the host collected, set before `iso_in_missed`.
+    iso_in_sent: AtomicU16,
     /// The frame the isochronous IN packet is armed for. Until that frame, [`on_interrupt`] leaves
     /// the packet armed.
     iso_in_deadline: AtomicU16,
     /// Remaining moves of the armed packet onto the next frame. No moves left discards the packet.
     iso_in_rearms: AtomicU16,
-    /// `DIEPTSIZ.XFRSIZ` written back when the armed packet moves to the next frame, outside DMA mode.
+    /// The length of the armed transfer.
     iso_in_len: AtomicU16,
     /// DSTS.FNSOF when an IN transfer last completed.
     in_done_frame: AtomicU16,
@@ -914,6 +969,7 @@ where
                     out_max_packet_size: AtomicU16::new(0),
                     in_transactions: AtomicU8::new(1),
                     iso_in_missed: AtomicBool::new(false),
+                    iso_in_sent: AtomicU16::new(0),
                     iso_in_deadline: AtomicU16::new(0),
                     iso_in_rearms: AtomicU16::new(0),
                     iso_in_len: AtomicU16::new(0),
@@ -3079,8 +3135,12 @@ where
     /// A packet the host did not collect in any of these frames is armed for later ones, and
     /// dropped after [`ISO_IN_RETRIES`].
     ///
-    /// Returns when the host collected the packet, or when it was dropped.
-    async fn write_iso_packet(&mut self, packet: &[u8]) -> Result<(), EndpointDisabledError> {
+    /// Of a high-bandwidth endpoint's packets, the host may collect only the first ones. The others
+    /// are dropped then: isochronous packets are never sent twice.
+    ///
+    /// Returns when the host collected the packet, or when it was dropped: how many bytes went
+    /// out, or all if none did.
+    async fn write_iso_packet(&mut self, packet: &[u8]) -> Result<usize, EndpointDisabledError> {
         let index = self.info.addr.index();
         // Before any register: the core's clock may be off while the bus is disabled.
         if !self.state.in_enabled.load(Ordering::Acquire) {
@@ -3165,7 +3225,7 @@ where
                 true
             });
             if !armed {
-                return Ok(());
+                return Ok(packet.len());
             }
 
             // Wait until the host collects it, or the interrupt discards it.
@@ -3187,7 +3247,14 @@ where
                     frame
                 };
                 self.state.iso_in_poll_frame.store(poll, Ordering::Relaxed);
-                return Ok(());
+                return Ok(packet.len());
+            }
+
+            let sent = usize::from(self.state.iso_in_sent.load(Ordering::Relaxed));
+            if sent > 0 {
+                let frame = self.state.iso_in_deadline.load(Ordering::Acquire);
+                self.state.iso_in_poll_frame.store(frame, Ordering::Relaxed);
+                return Ok((sent * usize::from(self.max_packet_size())).min(packet.len()));
             }
 
             let retry = retries < ISO_IN_RETRIES;
@@ -3276,16 +3343,21 @@ where
 
     async fn write_transfer(&mut self, buf: &[u8], needs_zlp: bool) -> Result<(), EndpointError> {
         if self.info.ep_type == EndpointType::Isochronous {
-            // One packet per service interval, or up to three at high speed for a high-bandwidth
-            // endpoint, which `buf` must fit in. `needs_zlp` doesn't apply.
-            let transactions = usize::from(self.state.in_transactions.load(Ordering::Relaxed));
-            if buf.len() > usize::from(self.max_packet_size()) * transactions {
-                return Err(EndpointError::BufferOverflow);
-            }
-            return Ok(self.write_iso_packet(buf).await?);
+            // `needs_zlp` doesn't apply.
+            return self.write_isochronous(buf).await.map(|_| ());
         }
 
         Ok(self.write_non_iso_transfer(buf, needs_zlp).await?)
+    }
+
+    async fn write_isochronous(&mut self, buf: &[u8]) -> Result<usize, EndpointError> {
+        // One packet per service interval, or up to three at high speed for a high-bandwidth
+        // endpoint, which `buf` must fit in.
+        let transactions = usize::from(self.state.in_transactions.load(Ordering::Relaxed));
+        if buf.len() > usize::from(self.max_packet_size()) * transactions {
+            return Err(EndpointError::BufferOverflow);
+        }
+        Ok(self.write_iso_packet(buf).await?)
     }
 }
 
