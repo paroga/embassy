@@ -1,8 +1,12 @@
-//! Video encoder (VENC).
+//! H.264 and JPEG video encoder (VENC).
 //!
 //! The VENC of the STM32N6 encodes H.264 frames and JPEG pictures in hardware.
 //!
-//! [`Venc`] owns the peripheral, in a mode: [`JpegMode`], in which [`Venc::new_jpeg`] creates it.
+//! [`Venc`] owns the peripheral, in a mode: [`H264Mode`] or [`JpegMode`]. [`Venc::new_h264_intra`]
+//! and [`Venc::new_jpeg`] create it in one.
+//!
+//! In H.264 mode, [`H264Mode`], it makes a constrained baseline stream, whose SPS and PPS the
+//! driver writes itself, see [`Venc::headers`].
 //!
 //! In JPEG mode, [`JpegMode`], it encodes baseline JPEG pictures, 4:2:0, with the standard Huffman
 //! tables. It writes the JFIF header, and the encoder the scan and the EOI marker after it.
@@ -12,11 +16,11 @@
 //! non-secure.
 //!
 //! With the `dcache` feature, the driver keeps the D-cache coherent with what the encoder reads
-//! and writes; without it, they have to be in memory the D-cache doesn't cache. The output starts
-//! at a multiple of 32 bytes, a cache line, so that no line holds both what it writes and
-//! something else; the output is used up to a multiple of 32 bytes. A frame that is leaked, with
-//! [`core::mem::forget`], leaves the encoder running, reading and writing buffers that are no
-//! longer borrowed.
+//! and writes; without it, they have to be in memory the D-cache doesn't cache. The buffers it
+//! writes, the output and those of [`H264Mode`], start at a multiple of 32 bytes, a cache line, so
+//! that no line holds both what it writes and something else; the output is used up to a multiple
+//! of 32 bytes. A frame that is leaked, with [`core::mem::forget`], leaves the encoder running,
+//! reading and writing buffers that are no longer borrowed.
 
 use core::future::poll_fn;
 use core::marker::PhantomData;
@@ -69,8 +73,11 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum Error {
-    /// The size or the quality is out of range.
+    /// The size is out of range, or the QP or quality.
     InvalidConfig,
+    /// The buffer of an [`H264Mode`] encoder is too small or misaligned, see
+    /// [`H264Mode::intra_buffer_len`].
+    InvalidBuffer,
     /// The input picture is too small or misaligned for the configured size.
     InvalidInput,
     /// The output buffer is misaligned, or too small for the headers.
@@ -124,10 +131,49 @@ pub struct HardwareConfig {
     pub config2: u32,
 }
 
-/// The video encoder, in mode `M`: [`JpegMode`]. It owns the peripheral.
+/// Encoder configuration.
+#[derive(Copy, Clone, Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct H264Config {
+    /// Width in pixels, 132..=1920, even.
+    pub width: u16,
+    /// Height in pixels, 96..=8176, even. At most what H.264 level 5.1 allows: 36864
+    /// macroblocks, 1920x4912.
+    pub height: u16,
+    /// Frame rate numerator.
+    pub fps_num: u32,
+    /// Frame rate denominator.
+    pub fps_den: u32,
+    /// QP, 0..=51. Lower is better quality and more bits.
+    pub qp: u8,
+}
+
+impl Default for H264Config {
+    fn default() -> Self {
+        Self {
+            width: 640,
+            height: 480,
+            fps_num: 30,
+            fps_den: 1,
+            qp: 26,
+        }
+    }
+}
+
+/// [`Venc`] mode: H.264 frames. It holds the state of the stream, and the encoder's buffer,
+/// borrowed for `'b`.
+pub struct H264Mode<'b> {
+    cfg: H264Config,
+    level: u8,
+    mb_w: u32,
+    mb_h: u32,
+    _buffers: PhantomData<&'b mut [u8]>,
+}
+
+/// The video encoder, in mode `M`: [`H264Mode`] or [`JpegMode`]. It owns the peripheral.
 pub struct Venc<'d, T: Instance, M: Mode> {
     _peri: Peri<'d, T>,
-    _mode: M,
+    mode: M,
 }
 
 trait SealedMode {
@@ -135,9 +181,16 @@ trait SealedMode {
     fn init(&self, regs: Regs);
 }
 
-/// A mode of [`Venc`]: [`JpegMode`].
+/// A mode of [`Venc`]: [`H264Mode`] or [`JpegMode`].
 #[allow(private_bounds)]
 pub trait Mode: SealedMode {}
+
+impl SealedMode for H264Mode<'_> {
+    fn init(&self, regs: Regs) {
+        common_registers(regs);
+    }
+}
+impl Mode for H264Mode<'_> {}
 
 /// [`Venc`] mode: JPEG pictures.
 pub struct JpegMode {
@@ -156,10 +209,7 @@ impl<'d, T: Instance, M: Mode> Venc<'d, T, M> {
     fn start_mode(peri: Peri<'d, T>, mode: M) -> Self {
         enable::<T>();
         mode.init(T::regs());
-        Self {
-            _peri: peri,
-            _mode: mode,
-        }
+        Self { _peri: peri, mode }
     }
 
     /// What the encoder is built with.
@@ -176,6 +226,154 @@ impl<'d, T: Instance, M: Mode> Venc<'d, T, M> {
 impl<'d, T: Instance, M: Mode> Drop for Venc<'d, T, M> {
     fn drop(&mut self) {
         disable::<T>();
+    }
+}
+
+impl<'b> H264Mode<'b> {
+    /// Bytes of the buffer of an encoder of `width` x `height` IDR frames, see
+    /// [`new_h264_intra`](Venc::new_h264_intra): the macroblock info of a frame, rounded up to a
+    /// cache line.
+    pub const fn intra_buffer_len(width: u16, height: u16) -> usize {
+        let mbs = (width as usize).div_ceil(16) * (height as usize).div_ceil(16);
+        (mbs * MB_INFO_LEN).next_multiple_of(CACHE_LINE)
+    }
+
+    /// Check `cfg`, and set up `buffers` for it, before the encoder is set up.
+    fn new(cfg: H264Config, buffers: &'b mut [u8]) -> Result<Self, Error> {
+        let mb_w = (cfg.width as u32).div_ceil(16);
+        let mb_h = (cfg.height as u32).div_ceil(16);
+        // The VENC encodes 144x96 macroblock-aligned pictures and larger, the width with up to 12
+        // pixels of fill, and up to 1920 pixels wide.
+        if !(132..=1920).contains(&cfg.width)
+            || cfg.height < 96
+            || cfg.width % 2 != 0
+            || cfg.height % 2 != 0
+            || mb_h > 511
+            || cfg.fps_num == 0
+            // The SPS carries twice it.
+            || cfg.fps_num > u32::MAX / 2
+            || cfg.fps_den == 0
+            || cfg.qp > 51
+        {
+            return Err(Error::InvalidConfig);
+        }
+        let level = level(mb_w, mb_h, cfg.fps_num.div_ceil(cfg.fps_den)).ok_or(Error::InvalidConfig)?;
+        let need = Self::intra_buffer_len(cfg.width, cfg.height);
+        if buffers.len() < need || buffers.as_ptr() as usize % CACHE_LINE != 0 {
+            return Err(Error::InvalidBuffer);
+        }
+        // The encoder reads the macroblock info of the last frame, before it wrote any: start
+        // from zeros, so that the stream doesn't depend on what the buffer held.
+        buffers[..need].fill(0);
+        // The encoder writes it behind the cache's back: drop what the cache holds of it.
+        dcache::clean_invalidate(&buffers[..need]);
+
+        Ok(Self {
+            cfg,
+            level,
+            mb_w,
+            mb_h,
+            _buffers: PhantomData,
+        })
+    }
+
+    fn headers(&self, dst: &mut [u8]) -> Result<usize, Error> {
+        let mut w = Writer { dst, at: 0 };
+        self.write_sps(&mut w)?;
+        self.write_pps(&mut w)?;
+        Ok(w.at)
+    }
+
+    fn write_sps(&self, w: &mut Writer) -> Result<(), Error> {
+        let mut b = Bits::new();
+        b.put(66, 8); // profile_idc: baseline
+        b.put(0b1110_0000, 8); // constraint_set0..2: constrained baseline
+        b.put(self.level as u32, 8);
+        b.ue(0); // seq_parameter_set_id
+        b.ue(12); // log2_max_frame_num_minus4: the encoder writes frame_num with 16 bits
+        b.ue(2); // pic_order_cnt_type: output order is decoding order
+        b.ue(1); // max_num_ref_frames
+        b.put(0, 1); // gaps_in_frame_num_value_allowed_flag
+        b.ue(self.mb_w - 1);
+        b.ue(self.mb_h - 1);
+        b.put(1, 1); // frame_mbs_only_flag
+        b.put(1, 1); // direct_8x8_inference_flag
+        let (crop_r, crop_b) = (
+            (self.mb_w * 16 - self.cfg.width as u32) / 2,
+            (self.mb_h * 16 - self.cfg.height as u32) / 2,
+        );
+        if crop_r != 0 || crop_b != 0 {
+            b.put(1, 1);
+            b.ue(0);
+            b.ue(crop_r);
+            b.ue(0);
+            b.ue(crop_b);
+        } else {
+            b.put(0, 1);
+        }
+        b.put(1, 1); // vui_parameters_present_flag
+        b.put(0, 4); // aspect ratio, overscan, video signal type, chroma location
+        b.put(1, 1); // timing_info_present_flag
+        b.put(self.cfg.fps_den, 32); // num_units_in_tick
+        b.put(2 * self.cfg.fps_num, 32); // time_scale: two fields per frame
+        b.put(1, 1); // fixed_frame_rate_flag
+        b.put(0, 3); // NAL and VCL HRD, pic_struct_present_flag
+        b.put(1, 1); // bitstream_restriction_flag
+        b.put(1, 1); // motion_vectors_over_pic_boundaries_flag
+        b.ue(0); // max_bytes_per_pic_denom
+        b.ue(0); // max_bits_per_mb_denom
+        b.ue(9); // log2_max_mv_length_horizontal
+        b.ue(7); // log2_max_mv_length_vertical
+        b.ue(0); // max_num_reorder_frames
+        b.ue(1); // max_dec_frame_buffering
+        b.trailing();
+        w.nal(0x27, b.bytes())
+    }
+
+    fn write_pps(&self, w: &mut Writer) -> Result<(), Error> {
+        let mut b = Bits::new();
+        b.ue(0); // pic_parameter_set_id
+        b.ue(0); // seq_parameter_set_id
+        b.put(0, 1); // entropy_coding_mode_flag: CAVLC
+        b.put(0, 1); // bottom_field_pic_order_in_frame_present_flag
+        b.ue(0); // num_slice_groups_minus1
+        b.ue(0); // num_ref_idx_l0_default_active_minus1
+        b.ue(0); // num_ref_idx_l1_default_active_minus1
+        b.put(0, 1); // weighted_pred_flag
+        b.put(0, 2); // weighted_bipred_idc
+        b.se(self.cfg.qp as i32 - 26); // pic_init_qp_minus26
+        b.se(0); // pic_init_qs_minus26
+        b.se(CHROMA_QP_OFFSET);
+        b.put(1, 1); // deblocking_filter_control_present_flag
+        b.put(0, 1); // constrained_intra_pred_flag
+        b.put(0, 1); // redundant_pic_cnt_present_flag
+        b.trailing();
+        w.nal(0x28, b.bytes())
+    }
+}
+
+impl<'d, 'b, T: Instance> Venc<'d, T, H264Mode<'b>> {
+    /// Create an H.264 encoder of IDR frames only: no frame is kept as a reference. `buffers`
+    /// holds the macroblock info, [`H264Mode::intra_buffer_len`] bytes at a multiple of 32; the
+    /// encoder owns it while it lives.
+    pub fn new_h264_intra(
+        peri: Peri<'d, T>,
+        _irq: impl interrupt::typelevel::Binding<T::Interrupt, InterruptHandler<T>> + 'd,
+        cfg: H264Config,
+        buffers: &'b mut [u8],
+    ) -> Result<Self, Error> {
+        let mode = H264Mode::new(cfg, buffers)?;
+        Ok(Venc::start_mode(peri, mode))
+    }
+
+    /// The H.264 level of the stream, times 10.
+    pub fn level(&self) -> u8 {
+        self.mode.level
+    }
+
+    /// Write the SPS and PPS, with their start codes, into `dst`.
+    pub fn headers(&self, dst: &mut [u8]) -> Result<usize, Error> {
+        self.mode.headers(dst)
     }
 }
 
@@ -458,6 +656,9 @@ fn quant_words(table: &[u8; 64]) -> [u32; 16] {
     words
 }
 
+/// Bytes of macroblock info that the encoder writes per macroblock.
+const MB_INFO_LEN: usize = 48;
+
 /// The status bits that end a frame with an error.
 const ERROR_IRQS: u32 = (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 9);
 
@@ -480,6 +681,38 @@ impl<T: Instance> Drop for StopOnDrop<T> {
         }
         regs.swreg14().write(|_| {});
     }
+}
+
+/// `chroma_qp_index_offset` of the PPS.
+const CHROMA_QP_OFFSET: i32 = 2;
+
+/// The smallest level that allows frames of `mb_w` x `mb_h` macroblocks at `fps`.
+fn level(mb_w: u32, mb_h: u32, fps: u32) -> Option<u8> {
+    let mbs = mb_w * mb_h;
+    let side = mb_w.max(mb_h);
+    // (level_idc, MaxMBPS, MaxFS), H.264 table A-1.
+    const LEVELS: [(u8, u32, u32); 15] = [
+        (10, 1485, 99),
+        (11, 3000, 396),
+        (12, 6000, 396),
+        (13, 11880, 396),
+        (20, 11880, 396),
+        (21, 19800, 792),
+        (22, 20250, 1620),
+        (30, 40500, 1620),
+        (31, 108000, 3600),
+        (32, 216000, 5120),
+        (40, 245760, 8192),
+        (41, 245760, 8192),
+        (42, 522240, 8704),
+        (50, 589824, 22080),
+        (51, 983040, 36864),
+    ];
+    LEVELS
+        .iter()
+        // Neither side may be more than sqrt(8 MaxFS) macroblocks (A.3.1).
+        .find(|&&(_, mbps, fs)| mbs <= fs && side * side <= 8 * fs && mbs.saturating_mul(fps) <= mbps)
+        .map(|&(l, _, _)| l)
 }
 
 /// The registers that both modes set once.
@@ -513,6 +746,85 @@ fn common_registers(regs: Regs) {
         w.set_rgb_coeff_e(37008);
     });
     regs.swreg55().write(|w| w.set_rgb_coeff_f(46740));
+}
+
+/// RBSP bits, MSB first.
+struct Bits {
+    buf: [u8; 64],
+    bits: usize,
+}
+
+impl Bits {
+    fn new() -> Self {
+        Self { buf: [0; 64], bits: 0 }
+    }
+
+    fn put(&mut self, val: u32, n: usize) {
+        for i in (0..n).rev() {
+            if val >> i & 1 != 0 {
+                self.buf[self.bits / 8] |= 0x80 >> (self.bits % 8);
+            }
+            self.bits += 1;
+        }
+    }
+
+    /// Unsigned Exp-Golomb.
+    fn ue(&mut self, val: u32) {
+        let v = val + 1;
+        let n = 32 - v.leading_zeros() as usize;
+        self.put(0, n - 1);
+        self.put(v, n);
+    }
+
+    /// Signed Exp-Golomb.
+    fn se(&mut self, val: i32) {
+        self.ue(if val > 0 {
+            2 * val as u32 - 1
+        } else {
+            2 * val.unsigned_abs()
+        });
+    }
+
+    /// rbsp_trailing_bits.
+    fn trailing(&mut self) {
+        self.put(1, 1);
+        self.bits = self.bits.next_multiple_of(8);
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.buf[..self.bits / 8]
+    }
+}
+
+/// Writes NAL units into a byte buffer.
+struct Writer<'a> {
+    dst: &'a mut [u8],
+    at: usize,
+}
+
+impl Writer<'_> {
+    fn byte(&mut self, b: u8) -> Result<(), Error> {
+        *self.dst.get_mut(self.at).ok_or(Error::InvalidOutput)? = b;
+        self.at += 1;
+        Ok(())
+    }
+
+    /// A NAL unit: start code, `header` and the RBSP with emulation prevention bytes.
+    fn nal(&mut self, header: u8, rbsp: &[u8]) -> Result<(), Error> {
+        for b in [0, 0, 0, 1, header] {
+            self.byte(b)?;
+        }
+        let mut zeros = 0;
+        for &b in rbsp {
+            if zeros == 2 && b <= 3 {
+                self.byte(3)?;
+                zeros = 0;
+            }
+            self.byte(b)?;
+            zeros = if b == 0 { zeros + 1 } else { 0 };
+        }
+        Ok(())
+    }
 }
 
 trait SealedInstance {
