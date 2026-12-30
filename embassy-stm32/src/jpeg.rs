@@ -518,6 +518,101 @@ impl<'d, T: Instance> Jpeg<'d, T, Async> {
         };
         check_decoded(&info, words)
     }
+
+    /// [`decode`](Jpeg::decode) through a ring of MCU rows, for an image that the RAM doesn't
+    /// hold whole: `consume` gets each MCU row in turn, its number and its pixels, as soon as
+    /// the codec has written it, and the codec waits while the ring is full.
+    ///
+    /// `ring` must be 4-byte aligned and hold at least two MCU rows of the image, see
+    /// [`ImageInfo::mcu_row_len`]; with more, the codec runs further ahead of `consume`. An MCU
+    /// row may be at most 65472 bytes: 2720 pixels wide in 4:2:0. Returns the image info, after
+    /// the last row is consumed.
+    pub async fn decode_rows(
+        &mut self,
+        src: &[u8],
+        ring: &mut [u8],
+        mut consume: impl AsyncFnMut(usize, &[u8]),
+    ) -> Result<ImageInfo, Error> {
+        use core::cell::Cell;
+
+        use embassy_sync::blocking_mutex::raw::NoopRawMutex;
+        use embassy_sync::signal::Signal;
+
+        let header = parse_header(src)?;
+        let info = header.info;
+        let row_len = info.mcu_row_len();
+        let slots = ring.len() / row_len;
+        if slots < 2 || !(ring.as_ptr() as usize).is_multiple_of(4) {
+            return Err(Error::InvalidConfig);
+        }
+        if row_len / 4 > CHUNK_WORDS {
+            return Err(Error::Unsupported);
+        }
+        let stage = stage_header(src, &header)?;
+        let body = words(&src[stage.src_at..]);
+        let tail: heapless::Vec<u32, 2> = tail_words(&src[stage.src_at + body.len() * 4..]).collect();
+        dcache::clean_invalidate_raw_parts(ring.as_ptr(), slots * row_len);
+
+        start_decode::<T>(&info, true);
+        let _stop = StopOnDrop::<T>::new();
+        let input = async {
+            for part in [&stage.words[..stage.len], body, &tail] {
+                feed_input::<T>(part).await;
+            }
+            core::future::pending::<()>().await;
+        };
+
+        // The DMA reads one row at a time into a free slot, the codec waiting in between, while
+        // `consume` takes the rows written. The slots don't overlap: each is borrowed apart.
+        let rows = info.mcus_y();
+        let base = ring.as_mut_ptr();
+        let slot = |row: usize| unsafe { base.add(row % slots * row_len) };
+        let (produced, consumed) = (Cell::new(0), Cell::new(0));
+        let (row_ready, slot_free) = (Signal::<NoopRawMutex, ()>::new(), Signal::<NoopRawMutex, ()>::new());
+        let dma = &mut self.outdma;
+        let producer = async {
+            for row in 0..rows {
+                while row >= consumed.get() + slots {
+                    slot_free.wait().await;
+                }
+                let dst = unsafe { core::slice::from_raw_parts_mut(slot(row).cast::<u32>(), row_len / 4) };
+                let n = read_output_row::<T>(dma, dst, row + 1 == rows).await?;
+                if n != row_len / 4 {
+                    return Err(Error::InputTruncated);
+                }
+                produced.set(row + 1);
+                row_ready.signal(());
+            }
+            Ok(())
+        };
+        let consumer = async {
+            for row in 0..rows {
+                while row >= produced.get() {
+                    row_ready.wait().await;
+                }
+                consume(row, unsafe { core::slice::from_raw_parts(slot(row), row_len) }).await;
+                consumed.set(row + 1);
+                slot_free.signal(());
+            }
+        };
+        let output = async {
+            let mut producer = core::pin::pin!(producer);
+            let mut consumer = core::pin::pin!(consumer);
+            match select(&mut producer, &mut consumer).await {
+                Either::First(Err(e)) => Err(e),
+                Either::First(Ok(())) => {
+                    consumer.await;
+                    Ok(())
+                }
+                // The consumer ends after the last row, which the producer has read.
+                Either::Second(()) => Ok(()),
+            }
+        };
+        match select(output, input).await {
+            Either::First(r) => r.map(|()| info),
+            Either::Second(()) => unreachable!(),
+        }
+    }
 }
 
 impl<'d, T: Instance, M: Mode> Jpeg<'d, T, M> {
@@ -854,6 +949,49 @@ fn stop_output(xfer: &mut LinkedListTransfer<'_>, dar: *const u32) -> Option<usi
     }
 }
 
+/// Read the output FIFO into `dst`, one MCU row of [`Jpeg::decode_rows`], with the D-cache
+/// lines of `dst` dropped. Returns the words read: fewer if the codec ended before. If `last`,
+/// the codec must end after it.
+async fn read_output_row<T: Instance>(
+    dma: &mut ChannelAndRequest<'_>,
+    dst: &mut [u32],
+    last: bool,
+) -> Result<usize, Error> {
+    if dst.len() > CHUNK_WORDS {
+        return Err(Error::Unsupported);
+    }
+    let mut chain = RowChain(Table::new([output_item::<T>(dma.request, dst)]));
+    dcache::clean_value(&chain);
+    let dar = dma.channel.destination_register();
+    // The end of the item interrupts: the codec doesn't, as it waits for the next row.
+    let options = TransferOptions {
+        complete_transfer_ir: true,
+        ..dma_options()
+    };
+    let mut xfer = unsafe { dma.channel.linked_list(&mut chain.0, options) };
+    T::regs().jpeg_cr().modify(|w| w.set_odmaen(true));
+    let r = select(&mut xfer, wait_eoc_or_output::<T>(false)).await;
+    T::regs().jpeg_cr().modify(|w| w.set_odmaen(false));
+    match r {
+        Either::First(()) => {
+            drop(xfer);
+            dcache::written_raw_parts(dst.as_ptr() as *const u8, dst.len() * 4);
+            if last && wait_eoc_or_output::<T>(true).await.ofnef() {
+                return Err(Error::OutputTooSmall);
+            }
+            Ok(dst.len())
+        }
+        Either::Second(_) => {
+            // As in `read_output`: the rest with the CPU.
+            let at = stop_output(&mut xfer, dar);
+            drop(xfer);
+            let done = at.map_or(dst.len(), |at| (at - dst.as_ptr() as usize) / 4);
+            dcache::written_raw_parts(dst.as_ptr() as *const u8, done * 4);
+            drain_output::<T>(dst, done)
+        }
+    }
+}
+
 /// Linked-list items per transfer: up to 4 MB.
 const MAX_ITEMS: usize = 64;
 
@@ -869,19 +1007,9 @@ impl Chain {
 
     /// Items reading the output FIFO into the parts of `dst`, one after the other.
     fn read<T: Instance>(&mut self, request: crate::dma::Request, dst: &mut [&mut [u32]]) -> Result<(), Error> {
-        let burst: u8 = dma_options().burst_length.into();
         let mut n = 0;
         for c in dst.iter_mut().flat_map(|p| p.chunks_mut(CHUNK_WORDS)) {
-            let mut item = unsafe { LinearItem::new_read(request, dor_ptr::<T>(), c, ItemConfig::default()) };
-            let tr1 = &mut item.item.tr1;
-            tr1.set_sbl_1(burst);
-            tr1.set_dbl_1(burst);
-            #[cfg(stm32n6)]
-            {
-                tr1.set_ssec(true);
-                tr1.set_dsec(true);
-            }
-            *self.0.items.get_mut(n).ok_or(Error::Unsupported)? = item;
+            *self.0.items.get_mut(n).ok_or(Error::Unsupported)? = output_item::<T>(request, c);
             n += 1;
         }
         for i in 1..n {
@@ -889,6 +1017,27 @@ impl Chain {
         }
         Ok(())
     }
+}
+
+/// A DMA linked list of one item, reading the output FIFO into an MCU row: aligned so that it
+/// doesn't cross a 64 KB boundary, and small, as it is set up and cleaned from the D-cache for
+/// every row.
+#[repr(C, align(32))]
+struct RowChain(Table<LinearItem, 1>);
+
+/// An item reading the output FIFO into `dst`, at most [`CHUNK_WORDS`].
+fn output_item<T: Instance>(request: crate::dma::Request, dst: &mut [u32]) -> LinearItem {
+    let burst: u8 = dma_options().burst_length.into();
+    let mut item = unsafe { LinearItem::new_read(request, dor_ptr::<T>(), dst, ItemConfig::default()) };
+    let tr1 = &mut item.item.tr1;
+    tr1.set_sbl_1(burst);
+    tr1.set_dbl_1(burst);
+    #[cfg(stm32n6)]
+    {
+        tr1.set_ssec(true);
+        tr1.set_dsec(true);
+    }
+    item
 }
 
 /// Read what is left in the output FIFO after the end of conversion.
