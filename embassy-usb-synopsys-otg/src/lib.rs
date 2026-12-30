@@ -246,7 +246,12 @@ where
                     let deadline = state.ep_states[*ep_num].iso_in_deadline.load(Ordering::Acquire);
                     // A packet is armed up to half the frame counter ahead.
                     let ahead = deadline.wrapping_sub(frame_number) & frame_mask;
-                    ahead == 0 || ahead > frame_mask / 2 + 1
+                    // The host can still be collecting the packets of a high-bandwidth endpoint
+                    // in the rest of their microframe: setting NAK would cut the transfer short,
+                    // and the host would get a part of it, then all of it again. If the host does
+                    // not collect it, it is dealt with in the next frame of the same parity.
+                    let high_bandwidth = state.ep_states[*ep_num].in_transactions.load(Ordering::Relaxed) > 1;
+                    (ahead == 0 && !high_bandwidth) || ahead > frame_mask / 2 + 1
                 }
         }) {
             trace!("Unsent message at EOF for ep: {}, frame: {}", ep_num, frame_number);
@@ -3110,7 +3115,15 @@ where
                 let now = self.regs.dsts().read().fnsof();
                 let poll = self.state.iso_in_poll_frame.load(Ordering::Relaxed);
                 let (frame, rearms) = if poll != NO_FRAME {
-                    let polls = (now.wrapping_sub(poll) & mask) / interval + 1;
+                    let mut polls = (now.wrapping_sub(poll) & mask) / interval + 1;
+                    // A high-bandwidth endpoint polled every microframe, armed for the next one,
+                    // sometimes had the host get only a part of its packets there, while another
+                    // isochronous IN endpoint was waiting for its poll: as if the core had not
+                    // fetched the last ones in time. Armed a microframe later, it gets them all,
+                    // at up to a transfer every two microframes.
+                    if interval == 1 && self.state.in_transactions.load(Ordering::Relaxed) > 1 {
+                        polls += 1;
+                    }
                     (poll.wrapping_add(polls * interval) & mask, 0)
                 } else if !searched {
                     // `rearms` counts the frames after this one, so the tries cover one interval.
