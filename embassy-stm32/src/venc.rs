@@ -835,6 +835,20 @@ pub struct RowFrame<'e, 'b, T: Instance> {
 unsafe impl<'e, 'b, T: Instance> Send for RowFrame<'e, 'b, T> {}
 
 impl<'e, 'b, T: Instance> RowFrame<'e, 'b, T> {
+    /// Write the next macroblock row: `fill` gets its 16 luma and 8 chroma rows in the ring,
+    /// `stride` bytes apart, once the encoder is done with what they held. The encoder starts
+    /// after the rows that fill the ring, and reads each row after that as soon as it is pushed.
+    pub async fn push(&mut self, fill: impl AsyncFnOnce(&mut [u8], &mut [u8])) -> Result<(), Error> {
+        self.push_inner(fill, true).await
+    }
+
+    /// [`push`](Self::push) for rows that a DMA writes, at least in part: without the D-cache
+    /// clean of the slot after `fill`. The D-cache must hold no line of the ring that the DMA
+    /// writes, and the CPU must clean what it writes itself.
+    pub async fn push_uncached(&mut self, fill: impl AsyncFnOnce(&mut [u8], &mut [u8])) -> Result<(), Error> {
+        self.push_inner(fill, false).await
+    }
+
     /// Start the encoder in low-latency mode, on the rows written so far.
     fn start(&mut self) {
         // The encoder reads the rows below the write pointer, from a ring of twice the sync rows,
@@ -852,10 +866,7 @@ impl<'e, 'b, T: Instance> RowFrame<'e, 'b, T> {
         self.running = Some(start::<T>(swreg14));
     }
 
-    /// Write the next macroblock row: `fill` gets its 16 luma and 8 chroma rows in the ring,
-    /// `stride` bytes apart, once the encoder is done with what they held. The encoder starts
-    /// after the rows that fill the ring, and reads each row after that as soon as it is pushed.
-    pub async fn push(&mut self, fill: impl AsyncFnOnce(&mut [u8], &mut [u8])) -> Result<(), Error> {
+    async fn push_inner(&mut self, fill: impl AsyncFnOnce(&mut [u8], &mut [u8]), clean: bool) -> Result<(), Error> {
         if self.written >= self.rows {
             return Err(Error::InvalidInput);
         }
@@ -880,8 +891,10 @@ impl<'e, 'b, T: Instance> RowFrame<'e, 'b, T> {
         let y = unsafe { core::slice::from_raw_parts_mut(self.y.add(slot * y_len), y_len) };
         let uv = unsafe { core::slice::from_raw_parts_mut(self.uv.add(slot * uv_len), uv_len) };
         fill(&mut *y, &mut *uv).await;
-        dcache::clean(y);
-        dcache::clean(uv);
+        if clean {
+            dcache::clean(y);
+            dcache::clean(uv);
+        }
         self.written += 1;
         let regs = T::regs();
         if self.running.is_some() {
