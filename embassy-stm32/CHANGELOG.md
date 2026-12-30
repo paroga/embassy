@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased - ReleaseDate
 
 D-cache:
-- feat: stm32: new `dcache` feature. On chips whose core has a D-cache (F7, H7, H7RS, N6), while it is on, the drivers clean and invalidate the cache lines of the buffers their DMA reads and writes: the generic DMA transfers (also those of JPEG) and ring buffers, SDMMC, DMA2D, DCMIPP, LTDC, CRYP, UCPD, triggered SPI, the NPU and Ethernet (the packet buffers, and the descriptors, padded to 32 bytes; `DMACCR.DSL` skips the padding on ETH v2). A buffer a DMA writes should start and end at a 32-byte cache line. Without the feature, such buffers have to be in memory that isn't cached.
+- feat: stm32: new `dcache` feature. On chips whose core has a D-cache (F7, H7, H7RS, N6), while it is on, the drivers clean and invalidate the cache lines of the buffers their DMA reads and writes: the generic DMA transfers (also those of JPEG) and ring buffers, SDMMC, DMA2D, DCMIPP, LTDC, CRYP, UCPD, triggered SPI, the NPU, VENC and Ethernet (the packet buffers, and the descriptors, padded to 32 bytes; `DMACCR.DSL` skips the padding on ETH v2). A buffer a DMA writes should start and end at a 32-byte cache line. Without the feature, such buffers have to be in memory that isn't cached.
 - breaking: stm32/eth: with the `dcache` feature, RX buffers must be 32-byte aligned (a pool with `ALIGN = 32`): the driver panics otherwise.
 
 DCMIPP:
@@ -33,6 +33,12 @@ H5:
 - feat: stm32/dma2d: support the STM32H5E/F DMA2D (`dma2d_v3`). Its interrupts are enabled in `DMA2D_IER`, `fill` converts the color to the ARGB8888 `DMA2D_OCOLR` format, and the background accepts YCbCr.
 - feat: stm32/jpeg: enable the JPEG codec on STM32H5E/F. Its GPDMA transfers use 8-beat bursts on all GPDMA chips, as ST Cube does: with single beats the H5F5 codec stalled after a few hundred bytes.
 - feat: stm32/adc: ADC3 of STM32H5E/F has `Temperature`, `VrefInt` and `Vbat` internal channels.
+
+VENC:
+- feat: stm32/venc: H.264 and JPEG encoder of the STM32N6 (`Venc`, in `H264Mode` or `JpegMode`). H.264: IDR and P frames, or IDR frames only without reference frames, CAVLC (constrained baseline) or CABAC (main), the QP set per frame, and the input whole or a few macroblock rows at a time through a ring (`encode_rows`, `Nv12Ring`).
+- feat: stm32/venc: `RowFrame::push_written` takes ring rows written by a producer that does not wait for the encoder, like a camera interface streaming into the ring; an encoder a ring behind fails the frame with `Error::InputOverrun`.
+- feat: stm32/venc: H.264 slices. `Venc::set_slice_rows` splits the frames into slices of that many macroblock rows. While a frame is encoded, `RowFrame::ready` and `RowFrame::wait_ready` return how much of its output is done, whole slices, so it can be sent before the frame ends; `RowFrame::output` returns those bytes and `RowFrame::is_done` whether the frame ended.
+- feat: stm32/venc: H.264 options that may change per frame, `Venc::set_options` with `H264Options`: deblocking filter and its offsets, chroma QP offset, constrained intra prediction, the 8x8 transform (high profile), quarter or whole pixel motion vectors, cyclic intra refresh, an intra area and two regions of interest with their own QP (`MbArea`), rate control per macroblock, and a QP change of flat macroblocks. `Venc::frame_stats` returns what the encoder found in the last frame (`FrameStats`: QP sum, squared error, flat macroblocks), and `Venc::hardware_config` what it is built with.
 
 LTDC / DMA2D:
 - fix: stm32/ltdc: `set_buffer` no longer panics (`unreachable!`) after `wait_line`. The line interrupt is now one-shot and `set_buffer` ignores the line flag.
