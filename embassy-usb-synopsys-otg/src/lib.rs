@@ -552,6 +552,11 @@ impl PhyType {
 /// Indicates that [State::ep_out_buffers] is empty.
 const EP_OUT_BUFFER_EMPTY: u16 = u16::MAX;
 
+/// How often an isochronous IN packet the host did not collect is armed again, for another poll.
+/// Some hosts skip polls: the MUSB of an Android tablet one microframe in five, up to four polls
+/// in a row.
+const ISO_IN_RETRIES: u32 = 16;
+
 /// Indicates that a frame number is not known. DSTS.FNSOF has 14 bits.
 const NO_FRAME: u16 = u16::MAX;
 
@@ -3071,7 +3076,8 @@ where
     /// each interval. Once a packet has been collected, that frame is known, and the next packet is
     /// armed for the next poll. Until then, the packet is armed for the next frame, and
     /// [`on_interrupt`] moves it on to each next frame it is not collected in, for one interval.
-    /// A packet the host did not collect in any of these frames is dropped.
+    /// A packet the host did not collect in any of these frames is armed for later ones, and
+    /// dropped after [`ISO_IN_RETRIES`].
     ///
     /// Returns when the host collected the packet, or when it was dropped.
     async fn write_iso_packet(&mut self, packet: &[u8]) -> Result<(), EndpointDisabledError> {
@@ -3099,6 +3105,7 @@ where
         };
 
         let mut searched = false;
+        let mut retries = 0;
         loop {
             self.wait_in_idle().await?;
             if self.dma() {
@@ -3122,6 +3129,12 @@ where
                     // fetched the last ones in time. Armed a microframe later, it gets them all,
                     // at up to a transfer every two microframes.
                     if interval == 1 && self.state.in_transactions.load(Ordering::Relaxed) > 1 {
+                        polls += 1;
+                    }
+                    // A frame of the other parity than before: some hosts poll only in frames of
+                    // one parity for a while. (Here, a retry has an interval of 1.)
+                    let missed = self.state.iso_in_deadline.load(Ordering::Relaxed);
+                    if retries > 0 && poll.wrapping_add(polls) & 1 == missed & 1 {
                         polls += 1;
                     }
                     (poll.wrapping_add(polls * interval) & mask, 0)
@@ -3177,8 +3190,20 @@ where
                 return Ok(());
             }
 
-            // The host did not poll where expected: find its frame again.
-            self.state.iso_in_poll_frame.store(NO_FRAME, Ordering::Relaxed);
+            let retry = retries < ISO_IN_RETRIES;
+            if retry {
+                retries += 1;
+                // Look through another interval.
+                searched = false;
+            }
+            let poll = if retry && interval == 1 {
+                // The host skipped a frame. Any later one will do.
+                self.regs.dsts().read().fnsof()
+            } else {
+                // The host did not poll where expected: find its frame again.
+                NO_FRAME
+            };
+            self.state.iso_in_poll_frame.store(poll, Ordering::Relaxed);
         }
     }
 
