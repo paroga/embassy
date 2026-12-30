@@ -2204,3 +2204,914 @@ foreach_interrupt!(
 
 dma_trait!(DmaIn, Instance);
 dma_trait!(DmaOut, Instance);
+
+#[cfg(test)]
+mod tests {
+    use core::future::Future;
+    use core::pin::pin;
+    use core::task::{Context, Poll, Waker};
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+    use std::vec::Vec;
+
+    use super::ChromaSubsampling::{S420, S422, S444};
+    use super::ColorSpace::{Grayscale, YCbCr};
+    use super::*;
+
+    /// A codec whose registers are plain RAM, others for each test: nothing happens in them by
+    /// itself.
+    #[derive(Copy, Clone)]
+    struct Fake;
+
+    std::thread_local! {
+        static REGS: *mut u32 = std::vec![0u32; 1024].leak().as_mut_ptr();
+    }
+
+    impl PeripheralType for Fake {}
+    impl SealedInstance for Fake {
+        fn regs() -> pac::jpeg::Jpeg {
+            unsafe { pac::jpeg::Jpeg::from_ptr(REGS.with(|r| *r) as *mut ()) }
+        }
+    }
+    impl Instance for Fake {
+        type Interrupt = <peripherals::JPEG as Instance>::Interrupt;
+    }
+    impl rcc::SealedRccPeripheral for Fake {
+        fn frequency() -> crate::time::Hertz {
+            unreachable!()
+        }
+        fn bus_frequency() -> crate::time::Hertz {
+            unreachable!()
+        }
+        const RCC_INFO: rcc::RccInfo = <peripherals::JPEG as rcc::SealedRccPeripheral>::RCC_INFO;
+    }
+    impl rcc::RccPeripheral for Fake {}
+
+    /// For the tests that run the codec: they share the state of the interrupt handler.
+    fn codec() -> (Jpeg<'static, Fake, Blocking>, MutexGuard<'static, ()>) {
+        static LOCK: Mutex<()> = Mutex::new(());
+        let jpeg = Jpeg {
+            _peripheral: unsafe { Peri::new_unchecked(Fake) },
+            indma: (),
+            outdma: (),
+            _marker: PhantomData,
+        };
+        (jpeg, LOCK.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Set the status register to the bits that `set` sets.
+    fn status(set: impl FnOnce(&mut pac::jpeg::regs::JpegSr)) {
+        let mut w = pac::jpeg::regs::JpegSr(0);
+        set(&mut w);
+        unsafe { Fake::regs().jpeg_sr().as_ptr().write_volatile(w) };
+    }
+
+    fn started() -> bool {
+        unsafe { Fake::regs().jpeg_confr0().as_ptr().read_volatile() }.start()
+    }
+
+    fn interrupt() {
+        unsafe { <InterruptHandler<Fake> as interrupt::typelevel::Handler<_>>::on_interrupt() };
+    }
+
+    fn poll<F: Future>(f: core::pin::Pin<&mut F>) -> Poll<F::Output> {
+        f.poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    /// `len` bytes at a multiple of 8, each different from those around it.
+    fn buffer(len: usize) -> &'static mut [u8] {
+        let words = std::vec![0u64; len.div_ceil(8)].leak();
+        let bytes = unsafe { core::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), len) };
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = (i as u32).wrapping_mul(0x9E37_79B1).to_be_bytes()[0];
+        }
+        bytes
+    }
+
+    fn info(width: u16, height: u16, color_space: ColorSpace, subsampling: ChromaSubsampling) -> ImageInfo {
+        ImageInfo {
+            width,
+            height,
+            color_space,
+            subsampling,
+        }
+    }
+
+    fn config(i: ImageInfo, quality: u8) -> EncodeConfig {
+        EncodeConfig {
+            width: i.width,
+            height: i.height,
+            color_space: i.color_space,
+            subsampling: i.subsampling,
+            quality,
+        }
+    }
+
+    const FORMATS: [(ColorSpace, ChromaSubsampling); 4] =
+        [(Grayscale, S444), (YCbCr, S444), (YCbCr, S422), (YCbCr, S420)];
+
+    /// Images of every format, whole MCUs and cut ones.
+    fn images() -> impl Iterator<Item = ImageInfo> {
+        [(1, 1), (8, 8), (16, 16), (17, 15), (31, 33), (48, 32), (50, 18)]
+            .into_iter()
+            .flat_map(|(w, h)| FORMATS.map(|(c, s)| info(w, h, c, s)))
+    }
+
+    fn header(i: ImageInfo, quality: u8) -> Vec<u8> {
+        let mut buf = std::vec![0; 1024];
+        let len = emit_jfif_header(&config(i, quality), &mut buf).unwrap();
+        buf.truncate(len);
+        buf
+    }
+
+    /// The planes of `i`, from the MCU-ordered `mcu`.
+    fn planes(i: &ImageInfo, mcu: &[u8]) -> [Vec<u8>; 3] {
+        let (cw, ch) = i.chroma_size();
+        let mut y = std::vec![0; i.width as usize * i.height as usize];
+        let (mut cb, mut cr) = (std::vec![0; cw * ch], std::vec![0; cw * ch]);
+        let dst = PlanarYCbCrMut {
+            y: &mut y,
+            cb: &mut cb,
+            cr: &mut cr,
+        };
+        mcu_to_planar(i, mcu, dst).unwrap();
+        [y, cb, cr]
+    }
+
+    #[test]
+    fn geometry() {
+        for ((color, sub), mcu, mcus, len, chroma) in [
+            (FORMATS[0], (8, 8), (161, 91), 64, (0, 0)),
+            (FORMATS[1], (8, 8), (161, 91), 192, (1281, 721)),
+            (FORMATS[2], (16, 8), (81, 91), 256, (641, 721)),
+            (FORMATS[3], (16, 16), (81, 46), 384, (641, 361)),
+            // The subsampling means nothing without chroma.
+            ((Grayscale, S420), (8, 8), (161, 91), 64, (0, 0)),
+        ] {
+            let i = info(1281, 721, color, sub);
+            assert_eq!((i.mcu_width(), i.mcu_height()), mcu);
+            assert_eq!((i.mcus_x(), i.mcus_y()), mcus);
+            assert_eq!(i.mcu_len(), len);
+            assert_eq!(i.mcu_row_len(), len * mcus.0);
+            assert_eq!(i.mcu_buffer_len(), len * mcus.0 * mcus.1);
+            assert_eq!(i.chroma_size(), chroma);
+        }
+        info(u16::MAX, u16::MAX, YCbCr, S444).check_len().unwrap();
+    }
+
+    #[test]
+    fn samples_are_where_the_offsets_say() {
+        for i in images() {
+            let mcu = buffer(i.mcu_buffer_len());
+            let [y, cb, cr] = planes(&i, mcu);
+            let (h, v) = i.luma_blocks();
+            let cw = i.chroma_size().0;
+            for py in 0..i.height as usize {
+                for px in 0..i.width as usize {
+                    assert_eq!(mcu[i.luma_offset(px, py)], y[py * i.width as usize + px], "{i:?}");
+                    if i.color_space == YCbCr {
+                        let (at, c) = (i.chroma_offset(px, py), py / v * cw + px / h);
+                        assert_eq!((mcu[at], mcu[at + 64]), (cb[c], cr[c]), "{i:?}");
+                    }
+                }
+            }
+        }
+        // By hand: the third MCU of a row, its last luma block, and the chroma after four of them.
+        let i = info(48, 32, YCbCr, S420);
+        assert_eq!(i.luma_offset(32 + 9, 10), 2 * 384 + 3 * 64 + 2 * 8 + 1);
+        assert_eq!(i.chroma_offset(32 + 9, 10), 2 * 384 + 4 * 64 + 5 * 8 + 4);
+        assert_eq!(i.luma_offset(0, 16), 3 * 384);
+    }
+
+    #[test]
+    fn planar_and_back() {
+        for i in images() {
+            let [y, cb, cr] = planes(&i, buffer(i.mcu_buffer_len()));
+            let src = || PlanarYCbCr {
+                y: &y,
+                cb: &cb,
+                cr: &cr,
+            };
+            let mut mcu = std::vec![0; i.mcu_buffer_len()];
+            planar_to_mcu(&i, src(), &mut mcu).unwrap();
+            assert_eq!(planes(&i, &mcu), [y.clone(), cb.clone(), cr.clone()], "{i:?}");
+            // Past the edges, the last row and column again.
+            let (w, h) = (i.width as usize, i.height as usize);
+            for py in 0..i.mcus_y() * i.mcu_height() {
+                for px in 0..i.mcus_x() * i.mcu_width() {
+                    let edge = y[py.min(h - 1) * w + px.min(w - 1)];
+                    assert_eq!(mcu[i.luma_offset(px, py)], edge, "{i:?} {px} {py}");
+                }
+            }
+
+            let short = mcu.len() - 1;
+            assert_eq!(planar_to_mcu(&i, src(), &mut mcu[..short]), Err(Error::InvalidConfig));
+            let small = PlanarYCbCr { y: &y[1..], ..src() };
+            assert_eq!(planar_to_mcu(&i, small, &mut mcu), Err(Error::InvalidConfig));
+            if i.color_space == YCbCr {
+                let small = PlanarYCbCr { cr: &cr[1..], ..src() };
+                assert_eq!(planar_to_mcu(&i, small, &mut mcu), Err(Error::InvalidConfig));
+            }
+        }
+    }
+
+    #[test]
+    fn nv12() {
+        const GAP: u8 = 0x5A;
+        for (w, h) in [(1, 1), (15, 17), (16, 16), (33, 47), (47, 33), (64, 48), (97, 50)] {
+            let i = info(w, h, YCbCr, S420);
+            let mcu = buffer(i.mcu_buffer_len());
+            let [y, cb, cr] = planes(&i, mcu);
+            let (w, h) = (w as usize, h as usize);
+            let (cw, ch) = i.chroma_size();
+            for (y_stride, uv_stride) in [(w, 2 * cw), (w + 5, 2 * cw + 9)] {
+                // The whole image, and each part of it in whole MCU rows.
+                for first in 0..i.mcus_y() {
+                    for rows in 1..=i.mcus_y() - first {
+                        let part = &mcu[first * i.mcu_row_len()..][..rows * i.mcu_row_len()];
+                        let (y0, y1) = (first * 16, ((first + rows) * 16).min(h));
+                        let (c0, c1) = (first * 8, ((first + rows) * 8).min(ch));
+                        // Not a byte more than needed.
+                        let mut out_y = std::vec![GAP; (y1 - y0 - 1) * y_stride + w];
+                        let mut out_uv = std::vec![GAP; (c1 - c0 - 1) * uv_stride + 2 * cw];
+                        let dst = Nv12Mut {
+                            y: &mut out_y,
+                            y_stride,
+                            uv: &mut out_uv,
+                            uv_stride,
+                        };
+                        mcu_to_nv12(&i, first, part, dst).unwrap();
+                        for (r, line) in out_y.chunks(y_stride).enumerate() {
+                            assert_eq!(line[..w], y[(y0 + r) * w..][..w], "{i:?} {first} {rows}");
+                            assert!(line[w..].iter().all(|&b| b == GAP));
+                        }
+                        for (r, line) in out_uv.chunks(uv_stride).enumerate() {
+                            for x in 0..cw {
+                                let at = (c0 + r) * cw + x;
+                                assert_eq!(line[2 * x..2 * x + 2], [cb[at], cr[at]], "{i:?} {first} {rows}");
+                            }
+                            assert!(line[2 * cw..].iter().all(|&b| b == GAP));
+                        }
+                        let mut only_uv = std::vec![GAP; out_uv.len()];
+                        mcu_to_nv12_chroma(&i, first, part, &mut only_uv, uv_stride).unwrap();
+                        assert_eq!(only_uv, out_uv);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nv12_buffers_are_checked() {
+        let i = info(33, 47, YCbCr, S420);
+        let row = i.mcu_row_len();
+        let mcu = buffer(4 * row);
+        let convert = |i: &ImageInfo, first, len, y_len, y_stride, uv_len, uv_stride| {
+            let (mut y, mut uv) = (std::vec![0; y_len], std::vec![0; uv_len]);
+            let dst = Nv12Mut {
+                y: &mut y,
+                y_stride,
+                uv: &mut uv,
+                uv_stride,
+            };
+            mcu_to_nv12(i, first, &mcu[..len], dst)
+        };
+        // 47 lines of 33 pixels, 24 of 17 chroma pairs.
+        let (y, uv) = (46 * 40 + 33, 23 * 40 + 34);
+        assert_eq!(convert(&i, 0, 3 * row, y, 40, uv, 40), Ok(()));
+        for (first, len, y, y_stride, uv, uv_stride) in [
+            (0, 3 * row, y - 1, 40, uv, 40),
+            (0, 3 * row, y, 40, uv - 1, 40),
+            (0, 3 * row, y, 32, uv, 40),
+            (0, 3 * row, y, 40, uv, 33),
+            (0, 3 * row - 1, y, 40, uv, 40),
+            (0, 0, y, 40, uv, 40),
+            (0, 4 * row, y, 40, uv, 40),
+            (1, 3 * row, y, 40, uv, 40),
+            (3, row, y, 40, uv, 40),
+        ] {
+            assert_eq!(
+                convert(&i, first, len, y, y_stride, uv, uv_stride),
+                Err(Error::InvalidConfig)
+            );
+        }
+        for (color, sub) in [(Grayscale, S420), (YCbCr, S422), (YCbCr, S444)] {
+            let i = info(16, 16, color, sub);
+            let len = i.mcu_buffer_len();
+            assert_eq!(convert(&i, 0, len, 256, 16, 256, 16), Err(Error::Unsupported));
+        }
+    }
+
+    /// Do what the DMA does for `item`: blocks of bursts, with the address offsets after each.
+    /// `src` and `dst` hold the addresses.
+    #[cfg(gpdma2d)]
+    fn run_item(item: &crate::dma::TwoDItem, src: &[u8], dst: &mut [u8]) {
+        use crate::pac::gpdma::vals::Dec;
+        let step = |by: u16, dec: Dec| if dec == Dec::Subtract { -(by as i64) } else { by as i64 };
+        let (tr1, br1) = (item.item.tr1, item.item.br1);
+        assert!(tr1.sinc() && tr1.dinc());
+        let burst = (tr1.sbl_1() as usize + 1) << tr1.sdw().to_bits();
+        assert_eq!(burst, (tr1.dbl_1() as usize + 1) << tr1.ddw().to_bits());
+        let mut from = item.item.sar.wrapping_sub(src.as_ptr() as u32) as i64;
+        let mut to = item.item.dar.wrapping_sub(dst.as_ptr() as u32) as i64;
+        for _ in 0..=br1.brc() {
+            for _ in 0..br1.bndt() as usize / burst {
+                dst[to as usize..][..burst].copy_from_slice(&src[from as usize..][..burst]);
+                from += burst as i64 + step(item.tr3.sao(), br1.sdec());
+                to += burst as i64 + step(item.tr3.dao(), br1.ddec());
+            }
+            from += step(item.br2.brsao(), br1.brsdec());
+            to += step(item.br2.brdao(), br1.brddec());
+        }
+    }
+
+    #[test]
+    #[cfg(gpdma2d)]
+    fn luma_with_a_2d_dma() {
+        for (width, stride) in [(1, 16), (16, 24), (33, 48), (1280, 1280), (1920, 2048), (1280, 8192)] {
+            let i = info(width, 16, YCbCr, S420);
+            let lines = i.mcus_x() * 16;
+            let mcu = buffer(i.mcu_row_len());
+            let y = buffer(15 * stride + lines);
+            y.fill(0x5A);
+            for item in luma_items(&i, mcu, y, stride).unwrap() {
+                run_item(&item, mcu, y);
+            }
+            // The lines of whole MCUs, and nothing between them.
+            let whole = info(lines as u16, 16, YCbCr, S420);
+            let expected = &planes(&whole, mcu)[0];
+            for (r, line) in y.chunks(stride).enumerate() {
+                assert_eq!(line[..lines], expected[r * lines..][..lines], "{width} {stride}");
+                assert!(line[lines..].iter().all(|&b| b == 0x5A));
+            }
+        }
+
+        let i = info(33, 16, YCbCr, S420);
+        let (mcu, y) = (buffer(i.mcu_row_len() + 384), buffer(16 * 8200));
+        let len = i.mcu_row_len();
+        for (mcu_part, y_part, stride) in [
+            (0..len - 384, 0..16 * 48, 48),
+            (0..len + 384, 0..16 * 48, 48),
+            (4..len + 4, 0..16 * 48, 48),
+            (0..len, 0..16 * 48 - 1, 48),
+            (0..len, 4..16 * 48 + 4, 48),
+            (0..len, 0..16 * 52, 52),
+            (0..len, 0..16 * 40, 40),
+            (0..len, 0..16 * 8200, 8200),
+        ] {
+            let r = luma_items(&i, &mcu[mcu_part], &mut y[y_part], stride);
+            assert_eq!(r.err(), Some(Error::InvalidConfig), "{stride}");
+        }
+        let i = info(33, 8, YCbCr, S422);
+        assert_eq!(luma_items(&i, mcu, y, 48).err(), Some(Error::Unsupported));
+    }
+
+    #[test]
+    fn output_is_read_in_parts() {
+        let request = Default::default();
+        let mut parts = [buffer(CHUNK_WORDS * 8 + 64), buffer(384), buffer(CHUNK_WORDS * 4)].map(words_mut);
+        let lens = [CHUNK_WORDS, CHUNK_WORDS, 16, 96, CHUNK_WORDS];
+        let mut chain = std::boxed::Box::new(Chain::new());
+        chain.read::<Fake>(request, &mut parts).unwrap();
+        let mut at = [0, 0, 0, 1, 2].map(|p: usize| parts[p].as_ptr() as u32);
+        at[1] += CHUNK_WORDS as u32 * 4;
+        at[2] += CHUNK_WORDS as u32 * 8;
+        for (n, item) in chain.0.items.iter().enumerate() {
+            let Some(&len) = lens.get(n) else {
+                assert_eq!(item.item.br1.bndt(), 0);
+                continue;
+            };
+            assert_eq!(item.item.sar, dor_ptr::<Fake>() as u32);
+            assert_eq!(item.item.dar, at[n]);
+            // Whole bursts of 32 bytes.
+            assert_eq!(item.item.br1.bndt() as usize, len * 4);
+            assert_eq!(len % BURST_WORDS, 0);
+            assert!(!item.item.tr1.sinc() && item.item.tr1.dinc());
+            assert_eq!(item.item.tr1.sbl_1(), 7);
+            // Each goes on with the next, the last ends.
+            let next = &raw const chain.0.items[n + 1] as u32 as u16;
+            assert_eq!(item.llr.la() << 2, if n + 1 < lens.len() { next } else { 0 });
+        }
+
+        let mut many: Vec<&mut [u32]> = (0..=MAX_ITEMS).map(|_| words_mut(buffer(4))).collect();
+        assert_eq!(chain.read::<Fake>(request, &mut many), Err(Error::Unsupported));
+    }
+
+    #[test]
+    fn the_rest_of_the_output_goes_into_its_part() {
+        // The FIFO never gets empty: up to the end of the parts.
+        status(|w| w.set_ofnef(true));
+        unsafe { dor_ptr::<Fake>().write_volatile(0x1234_5678) };
+        let (mut a, mut b, mut c) = ([0; 2], [0; 3], [0; 1]);
+        let r = drain_output_parts::<Fake>(&mut [&mut a, &mut b, &mut c], 3);
+        assert_eq!(r, Err(Error::OutputTooSmall));
+        const N: u32 = 0x1234_5678;
+        assert_eq!((a, b, c), ([0; 2], [0, N, N], [N]));
+        let mut d = [0; 3];
+        assert_eq!(drain_output::<Fake>(&mut d, 1), Err(Error::OutputTooSmall));
+        assert_eq!(d, [0, N, N]);
+        status(|_| {});
+        assert_eq!(drain_output::<Fake>(&mut d, 2), Ok(2));
+        assert_eq!(drain_output_parts::<Fake>(&mut [&mut a], 1), Ok(1));
+    }
+
+    #[test]
+    fn header_and_back() {
+        for i in images() {
+            for (width, height) in [(i.width, i.height), (4660, 258)] {
+                let i = ImageInfo { width, height, ..i };
+                let jpeg = header(i, 80);
+                let h = parse_header(&jpeg).unwrap();
+                assert_eq!((h.info, h.has_dht), (i, true));
+                assert_eq!(jpeg[h.sos_at..h.sos_at + 2], [0xFF, 0xDA]);
+                assert_eq!(ImageInfo::parse(&jpeg), Ok(i));
+                for len in 0..jpeg.len() {
+                    assert_eq!(ImageInfo::parse(&jpeg[..len]), Err(Error::InputTruncated));
+                    let mut short = std::vec![0; len];
+                    let r = emit_jfif_header(&config(i, 80), &mut short);
+                    assert_eq!(r, Err(Error::OutputTooSmall));
+                }
+            }
+        }
+    }
+
+    /// The marker segments of a JPEG up to SOS: where each starts, its marker, and its data.
+    fn segments(jpeg: &[u8]) -> Vec<(usize, u8, Vec<u8>)> {
+        assert_eq!(jpeg[..2], [0xFF, 0xD8]);
+        let mut out = Vec::new();
+        let mut at = 2;
+        loop {
+            assert_eq!(jpeg[at], 0xFF);
+            let len = u16::from_be_bytes([jpeg[at + 2], jpeg[at + 3]]) as usize;
+            out.push((at, jpeg[at + 1], jpeg[at + 4..at + 2 + len].to_vec()));
+            if jpeg[at + 1] == 0xDA {
+                return out;
+            }
+            at += 2 + len;
+        }
+    }
+
+    /// Where the segment `marker` starts.
+    fn find(jpeg: &[u8], marker: u8) -> usize {
+        segments(jpeg).iter().find(|s| s.1 == marker).unwrap().0
+    }
+
+    #[test]
+    fn unusual_headers() {
+        let i = info(640, 480, YCbCr, S420);
+        let good = header(i, 80);
+        let (dqt, sof, sos) = (find(&good, 0xDB), find(&good, 0xC0), find(&good, 0xDA));
+        let with = |at: usize, bytes: &[u8]| {
+            let mut j = good.clone();
+            j[at..at + bytes.len()].copy_from_slice(bytes);
+            ImageInfo::parse(&j)
+        };
+        let insert = |at: usize, bytes: &[u8]| {
+            let mut j = good.clone();
+            j.splice(at..at, bytes.iter().copied());
+            ImageInfo::parse(&j)
+        };
+
+        // Fill bytes, markers without a length, comments, restart interval.
+        for extra in [
+            &[0xFF, 0xFF][..],
+            &[0xFF, 0x01],
+            &[0xFF, 0xD3],
+            &[0xFF, 0xFE, 0, 5, 1, 0xFF, 0xD9],
+            &[0xFF, 0xDD, 0, 4, 0, 40],
+        ] {
+            for at in [2, dqt, sof, sos] {
+                assert_eq!(insert(at, extra), Ok(i), "{extra:x?}");
+            }
+        }
+        // Extended sequential, with 8 bits, is the same to the codec.
+        assert_eq!(with(sof + 1, &[0xC1]), Ok(i));
+        // Other sampling factors.
+        assert_eq!(with(sof + 11, &[0x21]), Ok(ImageInfo { subsampling: S422, ..i }));
+        assert_eq!(with(sof + 11, &[0x11]), Ok(ImageInfo { subsampling: S444, ..i }));
+
+        // Progressive, lossless and arithmetic coding, 12 bits, no size, 4:4:0, subsampled luma.
+        for code in [0xC2, 0xC3, 0xC5, 0xC9, 0xCA, 0xCF] {
+            assert_eq!(with(sof + 1, &[code]), Err(Error::Unsupported));
+        }
+        for (at, b) in [(4, &[12][..]), (5, &[0, 0]), (7, &[0, 0]), (11, &[0x12]), (14, &[0x21])] {
+            assert_eq!(with(sof + at, b), Err(Error::Unsupported));
+        }
+        // One component of several per scan, part of the coefficients.
+        assert_eq!(with(sos + 4, &[1]), Err(Error::Unsupported));
+        assert_eq!(with(sos + 12, &[5]), Err(Error::InvalidData));
+        // RGB, by Adobe's segment.
+        let adobe = |transform| [b"\xFF\xEE\0\x0EAdobe\0d\0\0\0\0".as_slice(), &[transform]].concat();
+        assert_eq!(insert(2, &adobe(0)), Err(Error::Unsupported));
+        assert_eq!(insert(2, &adobe(1)), Ok(i));
+
+        // Not a JPEG, no marker where one should be, an end, a segment shorter than its length.
+        assert_eq!(with(0, &[0xFE]), Err(Error::InvalidData));
+        assert_eq!(with(sof, &[0]), Err(Error::InvalidData));
+        assert_eq!(insert(sof, &[0xFF, 0xD9]), Err(Error::InvalidData));
+        assert_eq!(insert(sof, &[0xFF, 0xFE, 0, 1]), Err(Error::InvalidData));
+        // Without its frame header or quantization tables.
+        let mut j = good.clone();
+        j.drain(sof..sof + 19);
+        assert_eq!(ImageInfo::parse(&j), Err(Error::InvalidData));
+        let mut j = good.clone();
+        j.drain(dqt..dqt + 2 * 69);
+        assert_eq!(ImageInfo::parse(&j), Err(Error::InvalidData));
+    }
+
+    /// The bytes the codec reads for `src`, padded to a word.
+    fn staged(src: &[u8]) -> Vec<u8> {
+        let stage = stage_header(src, &parse_header(src).unwrap()).unwrap();
+        assert!(stage.src_at == src.len() || (src.as_ptr() as usize + stage.src_at) % 4 == 0);
+        stage.words[..stage.len]
+            .iter()
+            .copied()
+            .chain(tail_words(&src[stage.src_at..]))
+            .flat_map(u32::to_le_bytes)
+            .collect()
+    }
+
+    #[test]
+    fn stream_for_the_codec() {
+        for (color, sub) in FORMATS {
+            let i = info(160, 120, color, sub);
+            let mut jpeg = header(i, 80);
+            // What a camera adds, and the codec doesn't need.
+            jpeg.splice(2..2, [0xFF, 0xFF, 0xE1, 0, 5, 1, 2, 3, 0xFF, 0x01]);
+            let sof = jpeg.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();
+            jpeg.splice(sof..sof, [0xFF, 0xDD, 0, 4, 0, 40]);
+            let mut bare = jpeg.clone();
+            while let Some(at) = bare.windows(2).position(|w| w == [0xFF, 0xC4]) {
+                bare.drain(at..at + 2 + u16::from_be_bytes([bare[at + 2], bare[at + 3]]) as usize);
+            }
+            for (jpeg, has_dht) in [(&jpeg, true), (&bare, false)] {
+                for scan in 0..12u8 {
+                    for offset in 0..4 {
+                        // The scan ends in EOI, or is cut off.
+                        let scan: Vec<u8> = (1..=scan).collect();
+                        let src = buffer(offset + jpeg.len() + scan.len());
+                        src[offset..].copy_from_slice(&[&jpeg[..], &scan].concat());
+                        let src = &src[offset..];
+                        assert_eq!(parse_header(src).unwrap().has_dht, has_dht);
+
+                        let out = staged(src);
+                        let s = segments(&out);
+                        let of = |j: &[u8], code| -> Vec<Vec<u8>> {
+                            segments(j).into_iter().filter(|s| s.1 == code).map(|s| s.2).collect()
+                        };
+                        // Only the tables, the frame, the restart interval, and the padding,
+                        // right before the scan.
+                        let codes: Vec<u8> = s.iter().map(|s| s.1).collect();
+                        assert!(codes.iter().all(|c| [0xDB, 0xC0, 0xC4, 0xDD, 0xFE, 0xDA].contains(c)));
+                        assert_eq!(codes[codes.len() - 2..], [0xFE, 0xDA]);
+                        assert!((1..=4).contains(&s[s.len() - 2].2.len()));
+                        let plain = header(i, 80);
+                        for code in [0xDB, 0xC0, 0xDA] {
+                            assert_eq!(of(&out, code), of(&plain, code), "{code:x}");
+                        }
+                        assert_eq!(of(&out, 0xDD), [[0, 40]]);
+                        // The standard tables if it has none.
+                        let dht = of(
+                            &header(
+                                ImageInfo {
+                                    color_space: YCbCr,
+                                    ..i
+                                },
+                                80,
+                            ),
+                            0xC4,
+                        );
+                        match has_dht {
+                            true => assert_eq!(of(&out, 0xC4), of(&plain, 0xC4)),
+                            false => assert_eq!(of(&out, 0xC4), dht),
+                        }
+                        // Then the scan, an end after it, and zeros up to a word.
+                        let end = [&scan[..], &[0xFF, 0xD9]].concat();
+                        let sos = s.last().unwrap();
+                        let rest = &out[sos.0 + 4 + sos.2.len()..];
+                        assert_eq!(rest[..end.len()], end);
+                        assert!(rest.len() - end.len() < 8);
+                        assert!(rest[end.len()..].iter().all(|&b| b == 0));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grayscale_has_one_block_per_mcu() {
+        // Whatever the sampling factors say, which some encoders write as those of color images.
+        let i = info(160, 120, Grayscale, S444);
+        let mut jpeg = header(i, 80);
+        let sof = find(&jpeg, 0xC0);
+        jpeg[sof + 11] = 0x22;
+        assert_eq!(ImageInfo::parse(&jpeg), Ok(i));
+        let src = buffer(jpeg.len());
+        src.copy_from_slice(&jpeg);
+        let out = staged(src);
+        assert_eq!(out[find(&out, 0xC0) + 11], 0x11);
+    }
+
+    #[test]
+    fn quantization_tables() {
+        assert_eq!(lum_quant_scaled(50), LUM_QUANT);
+        assert_eq!(chrom_quant_scaled(50), CHROM_QUANT);
+        assert_eq!(lum_quant_scaled(100), [1; 64]);
+        // As libjpeg has them.
+        assert_eq!(lum_quant_scaled(75)[..8], [8, 6, 5, 8, 12, 20, 26, 31]);
+        assert_eq!(chrom_quant_scaled(75)[..4], [9, 9, 12, 24]);
+        assert_eq!(lum_quant_scaled(10)[..8], [80, 55, 50, 80, 120, 200, 255, 255]);
+        assert_eq!(chrom_quant_scaled(1), [255; 64]);
+        let mut seen = ZIGZAG;
+        seen.sort();
+        assert!(seen.iter().enumerate().all(|(i, &z)| i == z as usize));
+        // Each step of the zigzag goes to a neighbour.
+        for z in ZIGZAG.windows(2) {
+            let ((ay, ax), (by, bx)) = ((z[0] / 8, z[0] % 8), (z[1] / 8, z[1] % 8));
+            assert!(ay.abs_diff(by) <= 1 && ax.abs_diff(bx) <= 1);
+        }
+    }
+
+    #[test]
+    fn huffman_codes() {
+        // (length - 1, code) from tables K.3 to K.6.
+        let (len, code) = dc_huffenc_table(&DC_LUM_BITS, &DC_LUM_HUFFVAL);
+        assert_eq!(
+            [(len[0], code[0]), (len[5], code[5]), (len[11], code[11])],
+            [(1, 0b00), (2, 0b110), (8, 0b1_1111_1110)]
+        );
+        let (len, code) = dc_huffenc_table(&DC_CHROM_BITS, &DC_CHROM_HUFFVAL);
+        assert_eq!(
+            [(len[0], code[0]), (len[3], code[3]), (len[11], code[11])],
+            [(1, 0b00), (2, 0b110), (10, 0b111_1111_1110)]
+        );
+        // Symbols by run and size; the end of the block and a run of 16 come last.
+        let at = |run: usize, size: usize| run * 10 + size - 1;
+        let (eob, zrl) = (160, 161);
+        let (len, code) = ac_huffenc_table(&AC_LUM_BITS, &AC_LUM_HUFFVAL);
+        for (i, n, c) in [
+            (eob, 4, 0b1010),
+            (zrl, 11, 0b111_1111_1001),
+            (at(0, 1), 2, 0b00),
+            (at(0, 3), 3, 0b100),
+            (at(1, 1), 4, 0b1100),
+            (at(15, 10), 16, 0xFFFE),
+        ] {
+            assert_eq!((len[i] + 1, code[i]), (n, c));
+        }
+        let (len_c, code_c) = ac_huffenc_table(&AC_CHROM_BITS, &AC_CHROM_HUFFVAL);
+        for (i, n, c) in [
+            (eob, 2, 0b00),
+            (zrl, 10, 0b11_1111_1010),
+            (at(0, 1), 2, 0b01),
+            (at(1, 1), 4, 0b1011),
+            (at(15, 10), 16, 0xFFFE),
+        ] {
+            assert_eq!((len_c[i] + 1, code_c[i]), (n, c));
+        }
+        // No code starts another.
+        for (len, code) in [(len, code), (len_c, code_c)] {
+            for a in 0..AC_HUFF_TABLE_SIZE {
+                for b in 0..AC_HUFF_TABLE_SIZE {
+                    assert!(a == b || len[a] > len[b] || code[b] >> (len[b] - len[a]) != code[a]);
+                }
+            }
+        }
+
+        // In the registers, two symbols each, of the code the low byte.
+        load_huffenc::<Fake>();
+        let regs = Fake::regs();
+        for (table, len, code) in [(0, len, code), (1, len_c, code_c)] {
+            for i in 0..AC_HUFF_TABLE_SIZE {
+                let w = regs.huffenc_ac(table * 88 + i / 2).read();
+                assert_eq!((w.hlen(i % 2), w.hcode(i % 2)), (len[i], code[i] as u8));
+            }
+            let w = regs.huffenc_ac(table * 88 + 87).read();
+            assert_eq!([w.hcode(0), w.hcode(1), w.hlen(0), w.hlen(1)], [0xD6, 0xD7, 0xF, 0xF]);
+            let w = regs.huffenc_dc(table * 8 + 7).read();
+            assert_eq!([w.hcode(0), w.hcode(1), w.hlen(0), w.hlen(1)], [0xFF, 0xFF, 0xF, 0xF]);
+        }
+        assert_eq!(regs.huffenc_dc(0).read().hlen(0), 1);
+        assert_eq!(regs.huffenc_dc(8 + 5).read().hlen(1), 10);
+    }
+
+    #[test]
+    fn encoder_registers() {
+        let (_, _guard) = codec();
+        let regs = Fake::regs();
+        for (color, sub) in FORMATS {
+            let i = info(161, 119, color, sub);
+            configure_encode::<Fake>(&config(i, 60));
+            let color = color == YCbCr;
+            let w = regs.jpeg_confr1().read();
+            assert_eq!((w.de(), w.hdr(), w.ysize()), (false, false, 119));
+            assert_eq!((w.nf(), w.ns()), if color { (2, 2) } else { (0, 0) });
+            assert_eq!(regs.jpeg_confr3().read().xsize(), 161);
+            assert_eq!(regs.jpeg_confr2().read().nmcu() as usize, i.mcus_x() * i.mcus_y() - 1);
+            let (h, v) = i.luma_blocks();
+            let w = regs.jpeg_confrx(0).read();
+            assert_eq!((w.hsf(), w.vsf(), w.nb() as usize), (h as u8, v as u8, h * v - 1));
+            assert_eq!((w.qt(), w.ha(), w.hd()), (0, false, false));
+            // The tables of the header, in its order.
+            let jpeg = header(i, 60);
+            let dqt = segments(&jpeg).into_iter().filter(|s| s.1 == 0xDB);
+            for (n, s) in dqt.enumerate() {
+                assert_eq!(s.2[0] as usize, n);
+                for (k, &q) in s.2[1..].iter().enumerate() {
+                    assert_eq!(regs.qmem(n * 16 + k / 4).read().qcoef(k % 4), q);
+                }
+            }
+            if color {
+                for n in 1..3 {
+                    let w = regs.jpeg_confrx(n).read();
+                    assert_eq!((w.hsf(), w.vsf(), w.nb()), (1, 1, 0));
+                    assert_eq!((w.qt(), w.ha(), w.hd()), (1, true, true));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn encode_arguments() {
+        let i = info(33, 17, YCbCr, S420);
+        // 3 x 2 MCUs.
+        let src = buffer(6 * 384 + 8);
+        let check = |parts: &[&[u8]], i, quality| validate_encode(parts, &config(i, quality));
+        let (all, part) = (&src[..6 * 384], |a: usize, b: usize| &src[a * 384..b * 384]);
+        assert_eq!(check(&[all], i, 1), Ok(()));
+        assert_eq!(check(&[part(0, 1), part(1, 1), part(1, 5), part(5, 6)], i, 100), Ok(()));
+        // An even number of MCUs in all but the last part, where they are 64 or 192 bytes.
+        for i in [info(24, 8, Grayscale, S444), info(24, 8, YCbCr, S444)] {
+            let (mcu, len) = (i.mcu_len(), i.mcu_buffer_len());
+            assert_eq!(check(&[&src[..2 * mcu], &src[2 * mcu..len]], i, 80), Ok(()));
+            assert_eq!(check(&[&src[..mcu], &src[mcu..len]], i, 80), Err(Error::InvalidConfig));
+        }
+        for i in images() {
+            let step = input_step(&i);
+            assert!(step % 128 == 0 && step % i.mcu_len() == 0 && step <= 2 * i.mcu_len());
+        }
+        for (parts, i, quality) in [
+            (&[all][..], i, 0),
+            (&[all], i, 101),
+            (&[all], ImageInfo { width: 0, ..i }, 80),
+            (&[all], ImageInfo { height: 0, ..i }, 80),
+            (&[], i, 80),
+            (&[part(0, 5)], i, 80),
+            (&[&src[..6 * 384 + 4]], i, 80),
+            (&[&src[2..6 * 384 + 2]], i, 80),
+            // Parts not in whole MCUs, too many.
+            (&[&src[..100], &src[100..6 * 384]], i, 80),
+            (&[part(0, 1), part(1, 2), part(2, 3), part(3, 4), part(4, 6)], i, 80),
+        ] {
+            assert_eq!(check(parts, i, quality), Err(Error::InvalidConfig));
+        }
+    }
+
+    #[test]
+    fn payload_goes_behind_the_header() {
+        for offset in 0..4 {
+            for header_len in [607, 608, 609, 610] {
+                for multiple in [1, BURST_WORDS] {
+                    for room in 0..80 {
+                        let dst = &mut buffer(offset + header_len + room)[offset..];
+                        let (len, start) = (dst.len(), dst.as_ptr() as usize);
+                        match payload_words(dst, header_len, multiple) {
+                            Ok((at, payload)) => {
+                                assert_eq!(payload.as_ptr() as usize, start + at);
+                                assert!((start + at) % 4 == 0 && at >= header_len && at < header_len + 4);
+                                assert!(payload.len() % multiple == 0 && !payload.is_empty());
+                                // With room for EOI, and no whole burst left.
+                                let left = len - at - payload.len() * 4;
+                                assert!((2..2 + 4 * multiple).contains(&left));
+                            }
+                            Err(e) => {
+                                assert_eq!(e, Error::OutputTooSmall);
+                                assert!(room < 3 + 2 + 4 * multiple);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut dst = [1, 2, 3, 0, 5, 6, 7, 8, 9, 9, 9];
+        assert_eq!(finish_encode(&mut dst, 3, 4, 4), 9);
+        assert_eq!(dst[..9], [1, 2, 3, 5, 6, 7, 8, 0xFF, 0xD9]);
+    }
+
+    #[test]
+    fn decoded_image_in_parts() {
+        let i = info(33, 17, YCbCr, S420);
+        let len = i.mcu_buffer_len();
+        let lens = |parts: &[usize]| {
+            let mut bufs: Vec<&mut [u8]> = parts.iter().map(|&n| buffer(n)).collect();
+            decode_dst(&mut bufs, &i).map(|v| v.iter().map(|p| p.len() * 4).collect::<Vec<_>>())
+        };
+        assert_eq!(lens(&[len]), Ok(std::vec![len]));
+        assert_eq!(lens(&[len + 100]), Ok(std::vec![len]));
+        assert_eq!(lens(&[32, 416, len]), Ok(std::vec![32, 416, len - 448]));
+        assert_eq!(lens(&[len, 3]), Ok(std::vec![len]));
+        assert_eq!(lens(&[len - 32]), Err(Error::OutputTooSmall));
+        assert_eq!(lens(&[]), Err(Error::OutputTooSmall));
+        for part in [4, 16, 401, 408] {
+            assert_eq!(lens(&[part, len]), Err(Error::InvalidConfig));
+        }
+        assert_eq!(lens(&[32, 32, 32, 32, len]), Err(Error::InvalidConfig));
+        assert_eq!(
+            decode_dst(&mut [&mut buffer(len + 8)[2..]], &i),
+            Err(Error::InvalidConfig)
+        );
+
+        assert_eq!(check_decoded(&i, len / 4), Ok(i));
+        assert_eq!(check_decoded(&i, len / 4 - 1), Err(Error::InputTruncated));
+    }
+
+    #[test]
+    fn codec_that_does_not_end() {
+        let (mut jpeg, _guard) = codec();
+        let regs = Fake::regs();
+        let i = info(16, 16, YCbCr, S420);
+        let src = buffer(700);
+        let len = header(i, 80).len();
+        src[..len].copy_from_slice(&header(i, 80));
+        let dst = buffer(384);
+        // It takes all of the input, and waits for more.
+        status(|w| w.set_ifnff(true));
+        assert_eq!(jpeg.decode_blocking(src, dst), Err(Error::InputTruncated));
+        // It ends without output, or has more of it than the header says.
+        status(|w| w.set_eocf(true));
+        assert_eq!(jpeg.decode_blocking(src, dst), Err(Error::InputTruncated));
+        status(|w| w.set_ofnef(true));
+        assert_eq!(jpeg.decode_blocking(src, dst), Err(Error::InvalidData));
+        // An encode with more output than room.
+        let cfg = config(i, 80);
+        assert_eq!(jpeg.encode_blocking(dst, &cfg, src), Err(Error::OutputTooSmall));
+        // Stopped each time, with both FIFOs flushed.
+        assert!(!started());
+        assert!(regs.jpeg_cr().read().iff() && regs.jpeg_cr().read().off());
+
+        let small = jpeg.decode_blocking(src, &mut dst[..380]);
+        assert_eq!(small, Err(Error::OutputTooSmall));
+    }
+
+    #[test]
+    fn input_from_the_interrupt_handler() {
+        let (_, _guard) = codec();
+        let regs = Fake::regs();
+        let input: Vec<u32> = (1..=20).collect();
+        let last = || unsafe { dir_ptr::<Fake>().read_volatile() };
+        let mut feed = pin!(feed_input::<Fake>(&input));
+        assert!(poll(feed.as_mut()).is_pending());
+        assert!(regs.jpeg_cr().read().iftie());
+        // Nothing without room in the FIFO, then as much as it holds, 8 words.
+        status(|_| {});
+        interrupt();
+        assert_eq!(last(), 0);
+        status(|w| w.set_iftf(true));
+        for (written, done) in [(8, false), (16, false), (20, true)] {
+            assert!(poll(feed.as_mut()).is_pending());
+            interrupt();
+            assert_eq!(last(), written);
+            assert_eq!(regs.jpeg_cr().read().iftie(), !done);
+        }
+        assert!(poll(feed).is_ready());
+        assert!(poll(pin!(feed_input::<Fake>(&[]))).is_ready());
+
+        // Stopped halfway, it reads no more.
+        let mut feed = pin!(feed_input::<Fake>(&input));
+        assert!(poll(feed.as_mut()).is_pending());
+        interrupt();
+        stop_codec::<Fake>();
+        assert!(!regs.jpeg_cr().read().iftie());
+        assert_eq!(FEED_LEN.load(Ordering::Relaxed), 0);
+        interrupt();
+        assert_eq!(last(), 8);
+    }
+
+    #[test]
+    fn end_of_conversion_and_mcu_count() {
+        let (_, _guard) = codec();
+        let regs = Fake::regs();
+        // The codec counts too few MCUs of an image that isn't whole MCUs: 3 x 2.
+        status(|_| {});
+        start_decode::<Fake>(&info(33, 17, YCbCr, S420), true);
+        assert!(started() && regs.jpeg_cr().read().hpdie());
+        let w = regs.jpeg_confr1().read();
+        assert!(w.de() && w.hdr());
+        regs.jpeg_confr2().write(|w| w.set_nmcu(1));
+        status(|w| w.set_hpdf(true));
+        interrupt();
+        assert_eq!(regs.jpeg_confr2().read().nmcu(), 5);
+        assert!(!regs.jpeg_cr().read().hpdie());
+
+        // Output only counts when nobody reads it.
+        status(|w| w.set_ofnef(true));
+        assert!(poll(pin!(wait_eoc_or_output::<Fake>(true))).is_ready());
+        let mut end = pin!(wait_eoc_or_output::<Fake>(false));
+        assert!(poll(end.as_mut()).is_pending());
+        let w = regs.jpeg_cr().read();
+        assert_eq!((w.eocie(), w.ofneie()), (true, false));
+        status(|w| w.set_eocf(true));
+        interrupt();
+        assert!(!regs.jpeg_cr().read().eocie());
+        assert!(poll(end).is_ready());
+    }
+}
