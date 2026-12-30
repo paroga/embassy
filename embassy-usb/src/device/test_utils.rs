@@ -104,6 +104,13 @@ impl EndpointIn for TestEndpoint {
     async fn write_transfer(&mut self, buf: &[u8], needs_zlp: bool) -> Result<(), EndpointError> {
         Ok(self.io.write(self.info.addr, buf, needs_zlp)?)
     }
+
+    async fn write_isochronous(&mut self, buf: &[u8]) -> Result<usize, EndpointError> {
+        let packets = self.io.0.collected.borrow_mut().pop_front().unwrap_or(usize::MAX);
+        let len = packets.saturating_mul(self.info.max_packet_size.into()).min(buf.len());
+        self.io.write(self.info.addr, &buf[..len], false)?;
+        Ok(len)
+    }
 }
 
 impl EndpointOut for TestEndpoint {
@@ -333,6 +340,8 @@ struct TestIoInner {
     disabled: RefCell<Vec<EndpointAddress>>,
     enable_wakers: RefCell<Vec<Waker>>,
     frame_number: Cell<Option<u16>>,
+    /// How many packets the host collects of each of the next isochronous writes, then all.
+    collected: RefCell<VecDeque<usize>>,
 }
 
 impl TestIo {
@@ -365,6 +374,11 @@ impl TestIo {
     /// Data of the IN transfers written to `addr`.
     pub fn data(&self, addr: u8) -> Vec<Vec<u8>> {
         self.writes(addr).into_iter().map(|(data, _)| data).collect()
+    }
+
+    /// Have the host collect only so many packets of each of the next isochronous writes.
+    pub fn set_collected(&self, packets: &[usize]) {
+        self.0.collected.borrow_mut().extend(packets);
     }
 
     /// The frame number that the endpoints report.

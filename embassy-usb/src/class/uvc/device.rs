@@ -1868,6 +1868,12 @@ impl<'a, 'd, D: Driver<'d>> FrameWriter<'a, 'd, D> {
 
     /// Finishes the frame by sending the final packet with `EOF` set (and a ZLP for Bulk if needed).
     pub async fn finish(mut self) -> Result<(), EndpointError> {
+        // The host may collect only the first packets of a payload (see `send`), and the end of
+        // the frame must not be in those: it goes in a payload of its own, which is one packet.
+        if !self.is_bulk && self.filled > usize::from(self.endpoint.info().max_packet_size) {
+            self.send(false).await?;
+            self.filled = self.header_len;
+        }
         self.packet[1] |= HEADER_EOF;
         self.send(self.is_bulk).await
     }
@@ -1875,11 +1881,34 @@ impl<'a, 'd, D: Driver<'d>> FrameWriter<'a, 'd, D> {
     /// Aborts the frame by sending the final packet with `ERR | EOF` set so the host discards it.
     pub async fn abort(mut self) -> Result<(), EndpointError> {
         self.packet[1] |= HEADER_ERR | HEADER_EOF;
+        // In one packet, as in `finish`. The host discards the data.
+        if !self.is_bulk && self.filled > usize::from(self.endpoint.info().max_packet_size) {
+            self.filled = self.header_len;
+        }
         self.send(self.is_bulk).await
     }
 
-    /// Stamps the packet with the clock, if any, and sends it.
+    /// Sends the payload, and what the host left of it in another one: it may collect only the
+    /// first packets of a high-bandwidth endpoint's microframe.
     async fn send(&mut self, zlp: bool) -> Result<(), EndpointError> {
+        loop {
+            self.stamp();
+            if self.is_bulk {
+                return self.endpoint.write_transfer(&self.packet[..self.filled], zlp).await;
+            }
+            let sent = self.endpoint.write_isochronous(&self.packet[..self.filled]).await?;
+            if sent >= self.filled {
+                return Ok(());
+            }
+            // The header went out with the first packet.
+            self.packet
+                .copy_within(sent.max(self.header_len)..self.filled, self.header_len);
+            self.filled -= sent.max(self.header_len) - self.header_len;
+        }
+    }
+
+    /// Stamps the packet with the clock, if any.
+    fn stamp(&mut self) {
         if let Some((now, at)) = self.clock {
             // The clock and the frame number together, with no interrupt in between, as close to
             // the transfer as possible.
@@ -1888,7 +1917,6 @@ impl<'a, 'd, D: Driver<'d>> FrameWriter<'a, 'd, D> {
             self.sof = sof.unwrap_or(self.sof);
             write_scr(&mut self.packet[at..at + SCR_LEN], stc, self.sof);
         }
-        self.endpoint.write_transfer(&self.packet[..self.filled], zlp).await
     }
 }
 
@@ -2326,11 +2354,29 @@ mod tests {
         let frame = [7u8; 5000];
         embassy_futures::block_on(camera.write_frame(&frame)).unwrap();
         let log = mock.writes(0x83);
-        assert_eq!(log.len(), 2);
+        assert_eq!(log.len(), 3);
         assert_eq!(log[0].0.len(), 3072);
         assert_eq!(&log[0].0[..2], &[2, 0x81]);
         assert_eq!(log[1].0.len(), 2 + 5000 - 3070);
-        assert_eq!(&log[1].0[..2], &[2, 0x83]);
+        assert_eq!(&log[1].0[..2], &[2, 0x81]);
+        // The end of the frame, in a payload of one packet.
+        assert_eq!(log[2].0, &[2, 0x83]);
+
+        // The host collects only one and two packets of the first payloads: what it left goes on
+        // in the next, and nothing comes twice.
+        mock.set_collected(&[1, 2, 3, 1]);
+        let frame: Vec<u8, 9000> = (0..9000u32).map(|i| (i * i >> 7) as u8).collect();
+        embassy_futures::block_on(camera.write_frame(&frame)).unwrap();
+        let log = &mock.writes(0x83)[3..];
+        let mut got = std::vec::Vec::new();
+        for (i, payload) in log.iter().enumerate() {
+            let last = i == log.len() - 1;
+            assert_eq!(&payload.0[..2], &[2, if last { 0x82 } else { 0x80 }]);
+            assert!(!last || payload.0.len() <= 1024);
+            got.extend_from_slice(&payload.0[2..]);
+        }
+        assert_eq!(log[0].0.len(), 1024);
+        assert_eq!(got[..], frame[..]);
     }
 
     #[test]
